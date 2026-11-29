@@ -46,7 +46,8 @@ enum ScreenshotRenderer {
         )
         let framedPopover = frameMenuBarPopover(
             popoverRep: popoverRep,
-            statusBarText: "22.59 AERO · $8.26"
+            topLine: "22.5910",
+            bottomLine: "$8.26"
         )
         writePNG(framedPopover, to: outDir.appendingPathComponent("popover.png"))
 
@@ -120,7 +121,7 @@ enum ScreenshotRenderer {
             fixedHeight: 720,
             appearance: lightAppearance,
             includeWindowToolbarChrome: true,
-            scrollOffsetY: 890
+            scrollOffsetY: 960
         )
         let framedRPCPool = frameDesktopWindow(windowRep: rpcPoolRep, title: "ChainBar — 多 RPC 节点池")
         writePNG(framedRPCPool, to: outDir.appendingPathComponent("rpc-pool.png"))
@@ -137,7 +138,10 @@ enum ScreenshotRenderer {
         let endpoints = [ep1, ep2, ep3]
 
         let aeroID = UUID()
-        var aeroDisplay = StatusBarDisplayOptions.presetStandard()
+        var aeroDisplay = StatusBarDisplayOptions.presetStackedCompact()
+        aeroDisplay.tokenDecimals = 4
+        aeroDisplay.usdDecimals = 2
+        aeroDisplay.showDollarSign = true
         aeroDisplay.showAddressInPopover = false
         aeroDisplay.showPositionID = false
 
@@ -352,7 +356,8 @@ enum ScreenshotRenderer {
 
     private static func frameMenuBarPopover(
         popoverRep: NSBitmapImageRep,
-        statusBarText: String
+        topLine: String,
+        bottomLine: String
     ) -> NSBitmapImageRep {
         let popW = popoverRep.size.width
         let popH = popoverRep.size.height
@@ -374,9 +379,9 @@ enum ScreenshotRenderer {
             ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.08))
             ctx.fill(CGRect(x: 0, y: h - menuBarH, width: w, height: 0.5))
 
-            // Highlighted active ChainBar status item pill centered above popover
-            let pillW: CGFloat = 154
-            let pillH: CGFloat = 22
+            // Compact 2-row stacked ChainBar status item pill centered above popover
+            let pillW: CGFloat = 68
+            let pillH: CGFloat = 24
             let pillX = (w - pillW) / 2.0
             let pillY = h - menuBarH + (menuBarH - pillH) / 2.0
             let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
@@ -385,18 +390,19 @@ enum ScreenshotRenderer {
             ctx.setFillColor(CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.11))
             ctx.fillPath()
 
-            // Status bar green dot + text inside pill
-            let dotR: CGFloat = 3.5
-            ctx.setFillColor(CGColor(red: 0.18, green: 0.78, blue: 0.42, alpha: 1.0))
-            ctx.fillEllipse(in: CGRect(x: pillX + 10, y: pillY + (pillH - dotR * 2) / 2.0, width: dotR * 2, height: dotR * 2))
-
+            let stackedFont = NSFont.monospacedDigitSystemFont(ofSize: 9.2, weight: .medium)
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor(calibratedWhite: 0.10, alpha: 1.0)
+                .font: stackedFont,
+                .foregroundColor: NSColor(calibratedWhite: 0.10, alpha: 1.0),
+                .kern: -0.2
             ]
-            let attrStr = NSAttributedString(string: statusBarText, attributes: attrs)
-            let textSize = attrStr.size()
-            attrStr.draw(at: NSPoint(x: pillX + 22, y: pillY + (pillH - textSize.height) / 2.0 + 0.5))
+            let topAttr = NSAttributedString(string: topLine, attributes: attrs)
+            let botAttr = NSAttributedString(string: bottomLine, attributes: attrs)
+            let topSz = topAttr.size()
+            let botSz = botAttr.size()
+            let rightEdge = pillRect.maxX - 9
+            topAttr.draw(at: NSPoint(x: rightEdge - topSz.width, y: pillY + 11.4))
+            botAttr.draw(at: NSPoint(x: rightEdge - botSz.width, y: pillY + 1.4))
 
             // Subtle mock right-side macOS clock for realism
             let timeStr = NSAttributedString(

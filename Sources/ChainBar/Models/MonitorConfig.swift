@@ -410,7 +410,68 @@ enum StatusBarSeparator: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum StatusBarLayoutMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case singleLine = "single_line"
+    case stackedEqual = "stacked_equal"
+    case stackedLabelValue = "stacked_label_value"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .singleLine: return "单行"
+        case .stackedEqual: return "双层等大（上下两行 · 极省宽）"
+        case .stackedLabelValue: return "双层主次（上小下大 · 标签+数值）"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .singleLine: return "单行"
+        case .stackedEqual: return "双层等大"
+        case .stackedLabelValue: return "双层主次"
+        }
+    }
+}
+
+enum StatusBarStackedAlignment: String, Codable, CaseIterable, Identifiable, Sendable {
+    case center = "center"
+    case trailing = "trailing"
+    case leading = "leading"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .center: return "居中"
+        case .trailing: return "右对齐"
+        case .leading: return "左对齐"
+        }
+    }
+}
+
+struct StatusBarRenderedContent: Equatable, Sendable {
+    let layoutMode: StatusBarLayoutMode
+    let topLine: String
+    let bottomLine: String?
+
+    var isStacked: Bool {
+        layoutMode != .singleLine && bottomLine != nil
+    }
+
+    var plainText: String {
+        if let bottomLine, !bottomLine.isEmpty {
+            return topLine.isEmpty ? bottomLine : "\(topLine) / \(bottomLine)"
+        }
+        return topLine
+    }
+}
+
 struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
+    var layoutMode: StatusBarLayoutMode = .singleLine
+    var compactFont: Bool = false
+    var stackedAlignment: StatusBarStackedAlignment = .center
+
     var iconMode: StatusBarIconMode = .always
     var iconStyle: StatusBarIconStyle = .templateDefault
     var prefix: String = ""
@@ -435,6 +496,9 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        layoutMode = try c.decodeIfPresent(StatusBarLayoutMode.self, forKey: .layoutMode) ?? .singleLine
+        compactFont = try c.decodeIfPresent(Bool.self, forKey: .compactFont) ?? false
+        stackedAlignment = try c.decodeIfPresent(StatusBarStackedAlignment.self, forKey: .stackedAlignment) ?? .center
         iconMode = try c.decodeIfPresent(StatusBarIconMode.self, forKey: .iconMode) ?? .always
         iconStyle = try c.decodeIfPresent(StatusBarIconStyle.self, forKey: .iconStyle) ?? .templateDefault
         prefix = try c.decodeIfPresent(String.self, forKey: .prefix) ?? ""
@@ -456,8 +520,35 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         StatusBarDisplayOptions()
     }
 
+    static func presetStackedCompact() -> StatusBarDisplayOptions {
+        var o = StatusBarDisplayOptions()
+        o.layoutMode = .stackedEqual
+        o.compactFont = true
+        o.stackedAlignment = .trailing
+        o.iconMode = .warningsOnly
+        o.showTokenSymbol = false
+        o.showDollarSign = false
+        o.tokenDecimals = 2
+        o.usdDecimals = 1
+        return o
+    }
+
+    static func presetStackedLabelValue() -> StatusBarDisplayOptions {
+        var o = StatusBarDisplayOptions()
+        o.layoutMode = .stackedLabelValue
+        o.compactFont = false
+        o.stackedAlignment = .center
+        o.iconMode = .warningsOnly
+        o.showTokenSymbol = true
+        o.showUSDValue = false
+        o.tokenDecimals = 2
+        return o
+    }
+
     static func presetCompactDual() -> StatusBarDisplayOptions {
         var o = StatusBarDisplayOptions()
+        o.layoutMode = .singleLine
+        o.compactFont = true
         o.iconMode = .warningsOnly
         o.showTokenSymbol = false
         o.tokenDecimals = 2
@@ -467,6 +558,8 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
     static func presetPureNumber() -> StatusBarDisplayOptions {
         var o = StatusBarDisplayOptions()
+        o.layoutMode = .singleLine
+        o.compactFont = true
         o.iconMode = .hidden
         o.showTokenAmount = true
         o.showTokenSymbol = false
@@ -477,12 +570,174 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
     static func presetUSDOnly() -> StatusBarDisplayOptions {
         var o = StatusBarDisplayOptions()
+        o.layoutMode = .singleLine
+        o.compactFont = true
         o.iconMode = .hidden
         o.showTokenAmount = false
         o.showTokenSymbol = false
         o.showUSDValue = true
         o.usdDecimals = 2
         return o
+    }
+
+    private func formattedTokenNumber(_ amount: Double) -> String {
+        if tokenDecimals >= 0 {
+            return String(format: "%.\(min(6, tokenDecimals))f", amount)
+        }
+        return NumberFormatterUtil.formatCompactToken(amount)
+    }
+
+    private func formattedUSDNumber(_ usd: Double) -> String {
+        let num: String
+        if usdDecimals >= 0 {
+            num = String(format: "%.\(min(4, usdDecimals))f", usd)
+        } else {
+            let s = NumberFormatterUtil.formatUSD(usd)
+            num = s.hasPrefix("$") ? String(s.dropFirst()) : s
+        }
+        return showDollarSign ? "$\(num)" : num
+    }
+
+    func renderContent(
+        amount: Double?,
+        symbol: String?,
+        usd: Double?,
+        dailyAmount: Double? = nil,
+        aprPercent: Double? = nil
+    ) -> StatusBarRenderedContent {
+        if layoutMode == .singleLine {
+            return StatusBarRenderedContent(
+                layoutMode: .singleLine,
+                topLine: format(amount: amount, symbol: symbol, usd: usd, dailyAmount: dailyAmount, aprPercent: aprPercent),
+                bottomLine: nil
+            )
+        }
+
+        let sym = (symbol ?? "").trimmingCharacters(in: .whitespaces)
+        let pfx = prefix.trimmingCharacters(in: .whitespaces)
+
+        let rawTokenNum = (showTokenAmount && amount != nil) ? formattedTokenNumber(amount!) : nil
+        let tokenWithSym: String? = {
+            guard let num = rawTokenNum else { return nil }
+            if showTokenSymbol && !sym.isEmpty {
+                return "\(num) \(sym)"
+            }
+            return num
+        }()
+
+        let rawUSD = (showUSDValue && usd != nil) ? formattedUSDNumber(usd!) : nil
+
+        var extraParts: [String] = []
+        if showDailyRate, let dailyAmount, dailyAmount > 0 {
+            extraParts.append("+\(NumberFormatterUtil.formatToken(dailyAmount, maxDecimals: 1))/d")
+        }
+        if showAPR, let aprPercent, aprPercent > 0 {
+            extraParts.append(String(format: "%.1f%%", aprPercent))
+        }
+        let extraText = extraParts.isEmpty ? nil : extraParts.joined(separator: " ")
+
+        func joinWithPrefix(_ s: String) -> String {
+            pfx.isEmpty ? s : "\(pfx) \(s)"
+        }
+
+        switch layoutMode {
+        case .singleLine:
+            return StatusBarRenderedContent(
+                layoutMode: .singleLine,
+                topLine: format(amount: amount, symbol: symbol, usd: usd, dailyAmount: dailyAmount, aprPercent: aprPercent),
+                bottomLine: nil
+            )
+
+        case .stackedEqual:
+            if let t = tokenWithSym, let u = rawUSD {
+                let topBase = (valueOrder == .tokenFirst) ? t : u
+                let botBase = (valueOrder == .tokenFirst) ? u : t
+                let top = joinWithPrefix(topBase)
+                let bot = extraText.map { "\(botBase) \($0)" } ?? botBase
+                return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: top, bottomLine: bot)
+            }
+            if let t = tokenWithSym, let num = rawTokenNum {
+                if let ext = extraText {
+                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: joinWithPrefix(t), bottomLine: ext)
+                }
+                if !pfx.isEmpty {
+                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: pfx, bottomLine: t)
+                }
+                if showTokenSymbol && !sym.isEmpty {
+                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: sym, bottomLine: num)
+                }
+                return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: num, bottomLine: nil)
+            }
+            if let u = rawUSD {
+                if let ext = extraText {
+                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: joinWithPrefix(u), bottomLine: ext)
+                }
+                if !pfx.isEmpty {
+                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: pfx, bottomLine: u)
+                }
+                if showTokenSymbol && !sym.isEmpty {
+                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: sym, bottomLine: u)
+                }
+                return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: u, bottomLine: nil)
+            }
+            return StatusBarRenderedContent(
+                layoutMode: .stackedEqual,
+                topLine: format(amount: amount, symbol: symbol, usd: usd, dailyAmount: dailyAmount, aprPercent: aprPercent),
+                bottomLine: nil
+            )
+
+        case .stackedLabelValue:
+            // Top = micro label/context, Bottom = bold hero value (CPU / 47% style)
+            if !pfx.isEmpty {
+                let mainVal: String?
+                if let t = tokenWithSym, let u = rawUSD {
+                    mainVal = (valueOrder == .tokenFirst) ? t : u
+                } else {
+                    mainVal = tokenWithSym ?? rawUSD ?? extraText
+                }
+                if let mainVal {
+                    return StatusBarRenderedContent(layoutMode: .stackedLabelValue, topLine: pfx, bottomLine: mainVal)
+                }
+            }
+            if let num = rawTokenNum, let u = rawUSD {
+                if valueOrder == .tokenFirst {
+                    // Bold token on bottom, micro USD (or symbol + USD) on top
+                    let topLabel: String
+                    if let ext = extraText {
+                        topLabel = "\(u) \(ext)"
+                    } else if showTokenSymbol && !sym.isEmpty {
+                        topLabel = "\(sym) · \(u)"
+                    } else {
+                        topLabel = u
+                    }
+                    return StatusBarRenderedContent(layoutMode: .stackedLabelValue, topLine: topLabel, bottomLine: num)
+                } else {
+                    // Bold USD on bottom, micro token (or symbol) on top
+                    let topLabel: String
+                    if let ext = extraText {
+                        topLabel = "\(num) \(ext)"
+                    } else if showTokenSymbol && !sym.isEmpty {
+                        topLabel = "\(num) \(sym)"
+                    } else {
+                        topLabel = num
+                    }
+                    return StatusBarRenderedContent(layoutMode: .stackedLabelValue, topLine: topLabel, bottomLine: u)
+                }
+            }
+            if let num = rawTokenNum {
+                let topLabel = extraText ?? (showTokenSymbol && !sym.isEmpty ? sym : (!sym.isEmpty ? sym : "BAL"))
+                return StatusBarRenderedContent(layoutMode: .stackedLabelValue, topLine: topLabel, bottomLine: num)
+            }
+            if let u = rawUSD {
+                let topLabel = extraText ?? (!sym.isEmpty ? sym : "USD")
+                return StatusBarRenderedContent(layoutMode: .stackedLabelValue, topLine: topLabel, bottomLine: u)
+            }
+            return StatusBarRenderedContent(
+                layoutMode: .stackedLabelValue,
+                topLine: format(amount: amount, symbol: symbol, usd: usd, dailyAmount: dailyAmount, aprPercent: aprPercent),
+                bottomLine: nil
+            )
+        }
     }
 
     func format(
@@ -496,14 +751,9 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
         var tokenSegment: String? = nil
         if showTokenAmount, let amount {
-            let numStr: String
-            if tokenDecimals >= 0 {
-                numStr = String(format: "%.\(min(6, tokenDecimals))f", amount)
-            } else {
-                numStr = NumberFormatterUtil.formatCompactToken(amount)
-            }
+            let numStr = formattedTokenNumber(amount)
             if showTokenSymbol && !sym.isEmpty {
-                tokenSegment = "\(numStr) \(sym)"
+                tokenSegment = compactFont ? "\(numStr)\(sym)" : "\(numStr) \(sym)"
             } else {
                 tokenSegment = numStr
             }
@@ -513,14 +763,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
         var usdSegment: String? = nil
         if showUSDValue, let usd {
-            let formattedUSD: String
-            if usdDecimals >= 0 {
-                formattedUSD = String(format: "%.\(min(4, usdDecimals))f", usd)
-            } else {
-                let s = NumberFormatterUtil.formatUSD(usd)
-                formattedUSD = s.hasPrefix("$") ? String(s.dropFirst()) : s
-            }
-            let baseUSD = showDollarSign ? "$\(formattedUSD)" : formattedUSD
+            let baseUSD = formattedUSDNumber(usd)
             if !showTokenAmount && showTokenSymbol && !sym.isEmpty {
                 usdSegment = "\(baseUSD) \(sym)"
             } else {
@@ -534,9 +777,9 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
             let first = (valueOrder == .tokenFirst) ? t : u
             let second = (valueOrder == .tokenFirst) ? u : t
             switch separator {
-            case .dot: mainPart = "\(first) · \(second)"
-            case .slash: mainPart = "\(first) / \(second)"
-            case .parentheses: mainPart = "\(first) (\(second))"
+            case .dot: mainPart = compactFont ? "\(first)·\(second)" : "\(first) · \(second)"
+            case .slash: mainPart = compactFont ? "\(first)/\(second)" : "\(first) / \(second)"
+            case .parentheses: mainPart = compactFont ? "\(first)(\(second))" : "\(first) (\(second))"
             case .space: mainPart = "\(first) \(second)"
             }
         case let (t?, nil):
@@ -558,7 +801,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
             extras.append(String(format: "%.1f%%", aprPercent))
         }
 
-        let body = extras.joined(separator: " · ")
+        let body = extras.joined(separator: compactFont ? "·" : " · ")
         let pfx = prefix.trimmingCharacters(in: .whitespaces)
 
         if !pfx.isEmpty && !body.isEmpty {

@@ -607,6 +607,10 @@ struct MainWindowView: View {
 
     private var settingsForm: some View {
         VStack(spacing: 0) {
+            stickyStatusBarPreviewBar
+
+            Divider()
+
             Form {
                 Section("基本设置") {
                     TextField("显示名称", text: $vm.draft.name)
@@ -640,7 +644,7 @@ struct MainWindowView: View {
                     TextField("Multicall3 合约地址", text: $vm.draft.multicall3Address)
                         .font(.system(.caption, design: .monospaced))
 
-                    TextField("钱包地址", text: $vm.draft.accountAddress, prompt: Text("0x96A2..."))
+                    TextField("钱包地址", text: $vm.draft.accountAddress, prompt: Text("0x..."))
                         .font(.system(.body, design: .monospaced))
 
                     if !vm.draft.accountAddress.isEmpty && !isAddressValid {
@@ -693,10 +697,9 @@ struct MainWindowView: View {
         }
     }
 
-    private var statusBarAppearanceSection: some View {
-        let disp = vm.draft.statusBarDisplay
+    private var previewSampleValues: (amount: Double, symbol: String, usd: Double?, daily: Double?, apr: Double?) {
         let liveSnap = (vm.selectedID == controller.activeMonitor.id) ? controller.state.latestSnapshot : nil
-        let sampleAmount = liveSnap?.rawPrimaryAmount ?? 22.4652
+        let sampleAmount = liveSnap?.rawPrimaryAmount ?? 27.0502
         let sampleSymbol: String = {
             if let s = liveSnap?.rawPrimarySymbol { return s }
             switch vm.draft.kind {
@@ -705,45 +708,126 @@ struct MainWindowView: View {
             case .customEthCall: return vm.draft.customCallOptions.unitLabel
             }
         }()
-        let sampleUSD = liveSnap?.rawUSDValue ?? (vm.draft.kind == .customEthCall ? nil : 8.2143)
+        let sampleUSD = liveSnap?.rawUSDValue ?? (vm.draft.kind == .customEthCall ? nil : 9.61)
         let sampleDaily = liveSnap?.rawDailyAmount ?? (vm.draft.kind == .aeroRewards ? 6.5 : nil)
-        let sampleAPR = liveSnap?.estimatedAPRPercent ?? (vm.draft.kind == .aeroRewards ? 22.7 : nil)
-        let previewText = disp.format(
-            amount: sampleAmount,
-            symbol: sampleSymbol,
-            usd: sampleUSD,
-            dailyAmount: sampleDaily,
-            aprPercent: sampleAPR
+        let sampleAPR = liveSnap?.estimatedAPRPercent ?? (vm.draft.kind == .aeroRewards ? 21.4 : nil)
+        return (sampleAmount, sampleSymbol, sampleUSD, sampleDaily, sampleAPR)
+    }
+
+    /// Always-visible sticky header pinned above the scrollable Settings Form
+    private var stickyStatusBarPreviewBar: some View {
+        let disp = vm.draft.statusBarDisplay
+        let sample = previewSampleValues
+        let rendered = disp.renderContent(
+            amount: sample.amount,
+            symbol: sample.symbol,
+            usd: sample.usd,
+            dailyAmount: sample.daily,
+            aprPercent: sample.apr
         )
 
-        return Section {
-            // Live macOS menu bar preview
-            LabeledContent("状态栏实时预览") {
-                HStack(spacing: 4) {
-                    if disp.iconMode == .always {
-                        Image(systemName: disp.iconStyle.sfSymbol(for: vm.draft.kind))
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    if !previewText.isEmpty {
-                        Text(previewText)
-                            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("状态栏实时预览")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("\(disp.layoutMode.shortName)\(disp.compactFont ? " · 紧凑" : "")\(rendered.isStacked ? " · \(disp.stackedAlignment.displayName)" : "")")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
             }
 
-            // Quick presets
-            HStack(spacing: 6) {
-                Button("标准") { vm.draft.statusBarDisplay = .presetStandard() }
-                    .controlSize(.small)
-                Button("隐藏 AERO 双显") { vm.draft.statusBarDisplay = .presetCompactDual() }
-                    .controlSize(.small)
-                Button("极简纯数字") { vm.draft.statusBarDisplay = .presetPureNumber() }
-                    .controlSize(.small)
-                Button("仅美元") { vm.draft.statusBarDisplay = .presetUSDOnly() }
-                    .controlSize(.small)
+            Spacer()
+
+            // Realistic macOS dark menu-bar preview strip (exact proportions to NSStatusItem)
+            HStack(spacing: 4) {
+                if disp.iconMode == .always {
+                    Image(systemName: disp.iconStyle.sfSymbol(for: vm.draft.kind))
+                        .font(.system(size: disp.compactFont ? 11 : 12, weight: .medium))
+                }
+                if rendered.isStacked, let bottom = rendered.bottomLine {
+                    let hAlign: HorizontalAlignment = {
+                        switch disp.stackedAlignment {
+                        case .leading: return .leading
+                        case .center: return .center
+                        case .trailing: return .trailing
+                        }
+                    }()
+                    VStack(alignment: hAlign, spacing: rendered.layoutMode == .stackedLabelValue ? -1.5 : -1) {
+                        Text(rendered.topLine)
+                            .font(
+                                rendered.layoutMode == .stackedLabelValue
+                                    ? .system(size: disp.compactFont ? 7.5 : 8.2, weight: .semibold).monospacedDigit()
+                                    : .system(size: disp.compactFont ? 8.8 : 9.6, weight: .medium).monospacedDigit()
+                            )
+                            .lineLimit(1)
+                        Text(bottom)
+                            .font(
+                                rendered.layoutMode == .stackedLabelValue
+                                    ? .system(size: disp.compactFont ? 10.8 : 11.8, weight: .bold).monospacedDigit()
+                                    : .system(size: disp.compactFont ? 8.8 : 9.6, weight: .medium).monospacedDigit()
+                            )
+                            .lineLimit(1)
+                    }
+                } else if !rendered.topLine.isEmpty {
+                    Text(rendered.topLine)
+                        .font(.system(size: disp.compactFont ? 11.5 : 12.5, weight: .medium).monospacedDigit())
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 1.0)), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+            )
+            .help("上方固定预览栏会随下方任意外观设置实时更新")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var statusBarAppearanceSection: some View {
+        let disp = vm.draft.statusBarDisplay
+        let sample = previewSampleValues
+        let sampleSymbol = sample.symbol
+
+        return Section {
+            // Quick presets (including 2-row compact presets for Issue #1)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Button("双层紧凑") { vm.draft.statusBarDisplay = .presetStackedCompact() }
+                        .controlSize(.small)
+                    Button("上小下大") { vm.draft.statusBarDisplay = .presetStackedLabelValue() }
+                        .controlSize(.small)
+                    Button("标准单行") { vm.draft.statusBarDisplay = .presetStandard() }
+                        .controlSize(.small)
+                    Button("隐藏 \(sampleSymbol)") { vm.draft.statusBarDisplay = .presetCompactDual() }
+                        .controlSize(.small)
+                    Button("极简纯数字") { vm.draft.statusBarDisplay = .presetPureNumber() }
+                        .controlSize(.small)
+                    Button("仅美元") { vm.draft.statusBarDisplay = .presetUSDOnly() }
+                        .controlSize(.small)
+                }
+            }
+
+            // Layout & density controls (Issue #1)
+            Picker("布局模式", selection: $vm.draft.statusBarDisplay.layoutMode) {
+                ForEach(StatusBarLayoutMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+
+            Toggle("紧凑字号与间距（更省菜单栏宽度）", isOn: $vm.draft.statusBarDisplay.compactFont)
+
+            if disp.layoutMode != .singleLine {
+                Picker("双层对齐方式", selection: $vm.draft.statusBarDisplay.stackedAlignment) {
+                    ForEach(StatusBarStackedAlignment.allCases) { align in
+                        Text(align.displayName).tag(align)
+                    }
+                }
+                .pickerStyle(.segmented)
             }
 
             // Icon controls
@@ -800,15 +884,25 @@ struct MainWindowView: View {
 
             // Mix-and-match order & separator when both are visible
             if disp.showTokenAmount && disp.showUSDValue {
-                Picker("显示顺序", selection: $vm.draft.statusBarDisplay.valueOrder) {
-                    ForEach(StatusBarValueOrder.allCases) { order in
-                        Text(order.displayName).tag(order)
+                Picker(disp.layoutMode == .stackedLabelValue ? "大字主值项" : "显示顺序", selection: $vm.draft.statusBarDisplay.valueOrder) {
+                    if disp.layoutMode == .stackedLabelValue {
+                        Text("代币大字在下（上小美元）").tag(StatusBarValueOrder.tokenFirst)
+                        Text("美元大字在下（上小代币）").tag(StatusBarValueOrder.usdFirst)
+                    } else if disp.layoutMode == .stackedEqual {
+                        Text("代币在上 / 美元在下").tag(StatusBarValueOrder.tokenFirst)
+                        Text("美元在上 / 代币在下").tag(StatusBarValueOrder.usdFirst)
+                    } else {
+                        ForEach(StatusBarValueOrder.allCases) { order in
+                            Text(order.displayName).tag(order)
+                        }
                     }
                 }
 
-                Picker("分隔样式", selection: $vm.draft.statusBarDisplay.separator) {
-                    ForEach(StatusBarSeparator.allCases) { sep in
-                        Text(sep.displayName).tag(sep)
+                if disp.layoutMode == .singleLine {
+                    Picker("分隔样式", selection: $vm.draft.statusBarDisplay.separator) {
+                        ForEach(StatusBarSeparator.allCases) { sep in
+                            Text(sep.displayName).tag(sep)
+                        }
                     }
                 }
             }
@@ -826,7 +920,7 @@ struct MainWindowView: View {
         } header: {
             Text("状态栏与弹窗外观（支持自由混搭）")
         } footer: {
-            Text("仅修改外观选项时，点击保存会立即更新状态栏，无需等待重新请求链上数据。")
+            Text("顶部预览条固定置顶，向下滚动调整任意开关均可实时看到效果；仅修改外观时保存会立刻生效，无需等待链上请求。")
                 .font(.caption2)
         }
     }

@@ -64,7 +64,7 @@ final class AppController: ObservableObject {
     @Published var launchAtLoginEnabled: Bool = false
     @Published var launchAtLoginNote: String? = nil
 
-    var onStatusBarUpdate: ((String, FreshnessLevel, Bool, StatusBarDisplayOptions) -> Void)?
+    var onStatusBarUpdate: ((StatusBarRenderedContent, FreshnessLevel, Bool, StatusBarDisplayOptions) -> Void)?
 
     private var pollTask: Task<Void, Never>?
     private var fetchTask: Task<Void, Never>?
@@ -377,17 +377,22 @@ final class AppController: ObservableObject {
         let display = activeMonitor.statusBarDisplay
         switch state {
         case .idle, .loading:
-            onStatusBarUpdate?("同步中…", .fresh, false, display)
+            let content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "同步中…", bottomLine: nil)
+            onStatusBarUpdate?(content, .fresh, false, display)
         case .loaded(let snap):
             let fresh = snap.freshnessLevel(hasError: false)
-            let formatted = snap.formattedStatusBarText(using: display)
-            onStatusBarUpdate?(formatted, fresh, snap.statusBarBadgeWarning, display)
+            let content = snap.renderedStatusBarContent(using: display)
+            onStatusBarUpdate?(content, fresh, snap.statusBarBadgeWarning, display)
         case .failed(_, let last):
             if let last {
-                let formatted = last.formattedStatusBarText(using: display)
-                onStatusBarUpdate?("\(formatted) !", .critical, true, display)
+                var content = last.renderedStatusBarContent(using: display)
+                if !content.isStacked {
+                    content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "\(content.topLine) !", bottomLine: nil)
+                }
+                onStatusBarUpdate?(content, .critical, true, display)
             } else {
-                onStatusBarUpdate?("RPC 断开", .critical, true, display)
+                let content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "RPC 断开", bottomLine: nil)
+                onStatusBarUpdate?(content, .critical, true, display)
             }
         }
     }

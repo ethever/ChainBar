@@ -86,6 +86,16 @@ struct MonitorSnapshot: Equatable, Sendable {
         )
     }
 
+    func renderedStatusBarContent(using options: StatusBarDisplayOptions) -> StatusBarRenderedContent {
+        options.renderContent(
+            amount: rawPrimaryAmount,
+            symbol: rawPrimarySymbol,
+            usd: rawUSDValue,
+            dailyAmount: rawDailyAmount,
+            aprPercent: estimatedAPRPercent
+        )
+    }
+
     func blockAgeSeconds(at now: Date = Date()) -> Int {
         guard blockTimestamp > 0 else {
             return max(0, Int(now.timeIntervalSince(fetchedAt)))

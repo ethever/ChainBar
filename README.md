@@ -19,7 +19,7 @@
 - **区块号严格单调递增保护**：默认仅采用 `blockNumber > 本地最新区块` 的返回（本地无记录时视为 `0`），防止延迟极低但卡块的节点抢先返回 `== 本地块号` 并取消其他更新鲜的竞速节点；支持一键重置水位。
 - **区块新鲜度状态灯**：根据链上 `blockTimestamp` 与当前本机时间实时显示 `多久前` 与 **完整区块号**（如 `6秒前 · #26513816`）：绿点 `≤ 20s` / 黄点 `20–60s` / 红点 `> 60s` 或异常。
 - **纯链上池子定价（USDC / USDT）**：彻底去除 DefiLlama 等外部接口，直接读取链上流动性池价格（默认 Ethereum `Uniswap V4 · xAERO / USDC`）。
-- **状态栏自由混搭 + 隐私默认隐藏 + 本地持久化**：图标、代币名、精度、`$` 符号、排序、分隔符均可自由组合，弹窗默认隐藏钱包地址与 NFT ID（可在配置中按需开启），所有设置自动原子写入 `~/Library/Application Support/ChainBar/config.json`。
+- **状态栏紧凑双层布局 + 自由混搭 + 置顶实时预览**：支持单行、**双层等大（上下两行，宽度省近一半）**、**双层主次（上小下大）** 三种布局及紧凑字号/居中右对齐，设置页顶部固定 Sticky 预览条随滚动实时可见；弹窗默认隐藏钱包地址与 NFT ID，所有设置自动原子持久化至 `~/Library/Application Support/ChainBar/config.json`。
 - **低资源节能**：后台仅发单次轻量 Multicall3（约 5ms），关闭主界面自动最小化到状态栏并释放视图树内存，系统休眠/显示器熄屏自动暂停轮询。
 
 ## 通过 Homebrew 安装
@@ -40,7 +40,7 @@ brew uninstall --cask chainbar
 ## 本地源码构建与截图生成
 
 ```bash
-./build-app.sh --version 0.1.3 --zip       # 编译、生成图标并打包 Release zip + SHA256
+./build-app.sh --version 0.1.4 --zip       # 编译、生成图标并打包 Release zip + SHA256
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --self-test
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --once
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --render-screenshots docs/screenshots

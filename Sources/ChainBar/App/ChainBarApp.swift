@@ -89,7 +89,16 @@ struct ChainBarMain {
         assert(optMix.format(amount: 22.465, symbol: "AERO", usd: 8.21) == "$8 (22.5)", "Mixed format failed")
         let legacyDisplayJSON = #"{"tokenDecimals":4,"showTokenSymbol":false}"#.data(using: .utf8)!
         let decodedDisplay = try! JSONDecoder().decode(StatusBarDisplayOptions.self, from: legacyDisplayJSON)
-        assert(decodedDisplay.tokenDecimals == 4 && !decodedDisplay.showTokenSymbol && !decodedDisplay.showAddressInPopover && !decodedDisplay.showPositionID, "Backward-compatible StatusBarDisplayOptions decode failed")
+        assert(decodedDisplay.tokenDecimals == 4 && !decodedDisplay.showTokenSymbol && !decodedDisplay.showAddressInPopover && !decodedDisplay.showPositionID && decodedDisplay.layoutMode == .singleLine && !decodedDisplay.compactFont, "Backward-compatible StatusBarDisplayOptions decode failed")
+
+        // Verify 2-row stacked status bar layouts (Issue #1)
+        let stackedDual = StatusBarDisplayOptions.presetStackedCompact()
+        let dualContent = stackedDual.renderContent(amount: 27.0502, symbol: "AERO", usd: 9.6)
+        assert(dualContent.isStacked && dualContent.topLine == "27.05" && dualContent.bottomLine == "9.6", "Stacked equal layout mismatch: \(dualContent)")
+
+        let stackedLV = StatusBarDisplayOptions.presetStackedLabelValue()
+        let lvContent = stackedLV.renderContent(amount: 27.0502, symbol: "AERO", usd: 9.6)
+        assert(lvContent.isStacked && lvContent.topLine == "AERO" && lvContent.bottomLine == "27.05", "Stacked label+value layout mismatch: \(lvContent)")
 
         // Verify RPCPoolConfig persistence round-trip & legacy rpcURL migration
         let legacyJSON = """
@@ -234,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var mainWindow: NSWindow?
     private var mainWindowVM: MainWindowViewModel?
 
-    private var lastRenderedText: String?
+    private var lastRenderedContent: StatusBarRenderedContent?
     private var lastRenderedFreshness: FreshnessLevel?
     private var lastRenderedRangeWarning: Bool?
     private var lastRenderedDisplay: StatusBarDisplayOptions?
@@ -245,8 +254,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         popover.animates = true
         popover.delegate = self
 
-        controller.onStatusBarUpdate = { [weak self] text, freshness, rangeWarning, display in
-            self?.updateStatusButton(text: text, freshness: freshness, rangeWarning: rangeWarning, display: display)
+        controller.onStatusBarUpdate = { [weak self] content, freshness, rangeWarning, display in
+            self?.updateStatusButton(content: content, freshness: freshness, rangeWarning: rangeWarning, display: display)
         }
         controller.notifyStatusBar()
         controller.start()
@@ -267,22 +276,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         button.target = self
         button.action = #selector(statusBarClicked(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        updateStatusButton(text: "同步中…", freshness: .fresh, rangeWarning: false, display: controller.activeMonitor.statusBarDisplay)
+        let bootContent = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "同步中…", bottomLine: nil)
+        updateStatusButton(content: bootContent, freshness: .fresh, rangeWarning: false, display: controller.activeMonitor.statusBarDisplay)
     }
 
     private func updateStatusButton(
-        text: String,
+        content: StatusBarRenderedContent,
         freshness: FreshnessLevel,
         rangeWarning: Bool,
         display: StatusBarDisplayOptions
     ) {
-        if lastRenderedText == text
+        if lastRenderedContent == content
             && lastRenderedFreshness == freshness
             && lastRenderedRangeWarning == rangeWarning
             && lastRenderedDisplay == display {
             return
         }
-        lastRenderedText = text
+        lastRenderedContent = content
         lastRenderedFreshness = freshness
         lastRenderedRangeWarning = rangeWarning
         lastRenderedDisplay = display
@@ -297,7 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         case .hidden: shouldShowIcon = false
         }
 
-        if shouldShowIcon {
+        let resolvedIcon: (image: NSImage, isTinted: Bool)? = {
+            guard shouldShowIcon else { return nil }
             let symbolName: String
             let tintColor: NSColor?
             switch freshness {
@@ -317,27 +328,143 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                 }
             }
 
-            let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-            if let baseImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ChainBar")?.withSymbolConfiguration(symbolConfig) {
-                if let tintColor {
-                    let tinted = baseImg.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tintColor])) ?? baseImg
-                    tinted.isTemplate = false
-                    button.image = tinted
-                } else {
-                    baseImg.isTemplate = true
-                    button.image = baseImg
-                }
+            let ptSize: CGFloat = display.compactFont ? 11.0 : 12.0
+            let symbolConfig = NSImage.SymbolConfiguration(pointSize: ptSize, weight: .medium)
+            guard let baseImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ChainBar")?.withSymbolConfiguration(symbolConfig) else {
+                return nil
             }
-        } else {
-            button.image = nil
+            if let tintColor {
+                let tinted = baseImg.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tintColor])) ?? baseImg
+                tinted.isTemplate = false
+                return (tinted, true)
+            } else {
+                baseImg.isTemplate = true
+                return (baseImg, false)
+            }
+        }()
+
+        // 2-row stacked compact layout (renders crisp template/adaptive NSImage matching native macOS menu bar)
+        if content.isStacked, let bottomLine = content.bottomLine {
+            let stackedImg = renderStackedStatusBarImage(
+                topLine: content.topLine,
+                bottomLine: bottomLine,
+                layoutMode: content.layoutMode,
+                display: display,
+                leadingIcon: resolvedIcon?.image,
+                isTintedAlert: resolvedIcon?.isTinted ?? false
+            )
+            button.attributedTitle = NSAttributedString()
+            button.imagePosition = .imageOnly
+            button.image = stackedImg
+            return
         }
 
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
-        let titleString = (shouldShowIcon && !text.isEmpty) ? " \(text)" : text
+        // Single-line layout
+        button.imagePosition = .imageLeading
+        button.image = resolvedIcon?.image
+
+        let fontSize: CGFloat = display.compactFont ? 11.5 : 12.5
+        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        let kern: CGFloat = display.compactFont ? -0.2 : 0.0
+        let text = content.topLine
+        let titleString = (resolvedIcon != nil && !text.isEmpty) ? (display.compactFont ? " \(text)" : " \(text)") : text
         button.attributedTitle = NSAttributedString(
             string: titleString,
-            attributes: [.font: font]
+            attributes: [.font: font, .kern: kern]
         )
+    }
+
+    private func renderStackedStatusBarImage(
+        topLine: String,
+        bottomLine: String,
+        layoutMode: StatusBarLayoutMode,
+        display: StatusBarDisplayOptions,
+        leadingIcon: NSImage?,
+        isTintedAlert: Bool
+    ) -> NSImage {
+        let topFont: NSFont
+        let botFont: NSFont
+        let topY: CGFloat
+        let botY: CGFloat
+
+        switch layoutMode {
+        case .stackedLabelValue:
+            topFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 7.5 : 8.2, weight: .semibold)
+            botFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 10.8 : 11.8, weight: .bold)
+            topY = display.compactFont ? 11.4 : 11.5
+            botY = display.compactFont ? -0.2 : -0.5
+        default: // .stackedEqual
+            topFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 8.8 : 9.6, weight: .medium)
+            botFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 8.8 : 9.6, weight: .medium)
+            topY = display.compactFont ? 10.4 : 10.2
+            botY = display.compactFont ? 0.4 : 0.0
+        }
+
+        let kern: CGFloat = display.compactFont ? -0.25 : -0.1
+        let topMeasure = NSAttributedString(string: topLine, attributes: [.font: topFont, .kern: kern]).size()
+        let botMeasure = NSAttributedString(string: bottomLine, attributes: [.font: botFont, .kern: kern]).size()
+
+        let textBlockW = ceil(max(topMeasure.width, botMeasure.width))
+        let iconW: CGFloat = (leadingIcon != nil) ? 13.0 : 0.0
+        let iconGap: CGFloat = (leadingIcon != nil) ? 3.5 : 0.0
+        let padH: CGFloat = 1.0
+        let totalW = max(12.0, padH + iconW + iconGap + textBlockW + padH)
+        let totalH: CGFloat = 22.0
+
+        let alignment = display.stackedAlignment
+        let drawIcon: NSImage? = {
+            guard let leadingIcon else { return nil }
+            if isTintedAlert { return leadingIcon }
+            let blackSymbol = leadingIcon.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.black])) ?? leadingIcon
+            blackSymbol.isTemplate = false
+            return blackSymbol
+        }()
+
+        let img = NSImage(size: NSSize(width: totalW, height: totalH), flipped: false) { _ in
+            let textColor: NSColor = isTintedAlert ? .labelColor : .black
+
+            if let icon = drawIcon {
+                let iconSz = icon.size
+                let drawH = min(13.0, iconSz.height > 0 ? iconSz.height : 12.0)
+                let drawW = iconSz.height > 0 ? (iconSz.width / iconSz.height) * drawH : 12.0
+                let iconRect = NSRect(
+                    x: padH + (iconW - drawW) / 2.0,
+                    y: (totalH - drawH) / 2.0,
+                    width: drawW,
+                    height: drawH
+                )
+                icon.draw(in: iconRect)
+            }
+
+            let textOriginX = padH + iconW + iconGap
+            func alignedX(for width: CGFloat) -> CGFloat {
+                switch alignment {
+                case .leading: return textOriginX
+                case .center: return textOriginX + (textBlockW - width) / 2.0
+                case .trailing: return textOriginX + (textBlockW - width)
+                }
+            }
+
+            let topAttrs: [NSAttributedString.Key: Any] = [
+                .font: topFont,
+                .foregroundColor: textColor,
+                .kern: kern
+            ]
+            let botAttrs: [NSAttributedString.Key: Any] = [
+                .font: botFont,
+                .foregroundColor: textColor,
+                .kern: kern
+            ]
+
+            NSAttributedString(string: topLine, attributes: topAttrs)
+                .draw(at: NSPoint(x: alignedX(for: topMeasure.width), y: topY))
+            NSAttributedString(string: bottomLine, attributes: botAttrs)
+                .draw(at: NSPoint(x: alignedX(for: botMeasure.width), y: botY))
+
+            return true
+        }
+        img.isTemplate = !isTintedAlert
+        return img
     }
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {
