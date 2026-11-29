@@ -1,0 +1,394 @@
+import AppKit
+import Foundation
+import ServiceManagement
+
+enum ConfigStore {
+    static var configURL: URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        let dir = base.appendingPathComponent("ChainBar", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("config.json")
+    }
+
+    static func load() -> AppConfig {
+        let url = configURL
+        guard let data = try? Data(contentsOf: url) else {
+            let initial = AppConfig.initialDefault()
+            save(initial)
+            return initial
+        }
+        let decoder = JSONDecoder()
+        if let decoded = try? decoder.decode(AppConfig.self, from: data),
+           decoded.schemaVersion == AppConfig.currentSchemaVersion,
+           !decoded.monitors.isEmpty {
+            // Re-save seamlessly if legacy rpcURL was migrated to rpcPool
+            if let raw = String(data: data, encoding: .utf8), !raw.contains("\"rpcPool\"") {
+                save(decoded)
+            }
+            return decoded
+        }
+        var fresh = AppConfig.initialDefault()
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let mons = obj["monitors"] as? [[String: Any]],
+           let first = mons.first {
+            if let rpc = first["rpcURL"] as? String, !rpc.isEmpty {
+                fresh.monitors[0].rpcPool = RPCPoolConfig(
+                    endpoints: [RPCEndpoint(label: "主节点", url: rpc, enabled: true)]
+                )
+            }
+            if let addr = first["accountAddress"] as? String, !addr.isEmpty {
+                fresh.monitors[0].accountAddress = addr
+            }
+        }
+        save(fresh)
+        return fresh
+    }
+
+    static func save(_ config: AppConfig) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(config) else { return }
+        try? data.write(to: configURL, options: .atomic)
+    }
+}
+
+@MainActor
+final class AppController: ObservableObject {
+    @Published var config: AppConfig
+    @Published var state: MonitorLoadState = .idle
+    @Published var isRefreshing: Bool = false
+    @Published var lastFetchWasLightweight: Bool = false
+    @Published var staleSkipNote: String? = nil
+    @Published var launchAtLoginEnabled: Bool = false
+    @Published var launchAtLoginNote: String? = nil
+
+    var onStatusBarUpdate: ((String, FreshnessLevel, Bool, StatusBarDisplayOptions) -> Void)?
+
+    private var pollTask: Task<Void, Never>?
+    private var fetchTask: Task<Void, Never>?
+    private var isPausedForPower: Bool = false
+    private var activeSurfaceCount: Int = 0
+    private var lastFullRefreshAt: Date = .distantPast
+    private let backgroundFullRefreshInterval: TimeInterval = 300 // 5 min
+    private var powerObservers: [NSObjectProtocol] = []
+
+    init(config: AppConfig = ConfigStore.load()) {
+        self.config = config
+        refreshLaunchAtLoginStatus()
+        observePowerEvents()
+    }
+
+    func shutdown() {
+        pollTask?.cancel()
+        fetchTask?.cancel()
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in powerObservers {
+            nc.removeObserver(obs)
+        }
+        powerObservers.removeAll()
+    }
+
+    var activeMonitor: MonitorItemConfig {
+        config.activeMonitor
+    }
+
+    func start() {
+        refreshNow(mode: .full, forceDiscovery: true)
+        restartPollingLoop()
+    }
+
+    func surfaceDidOpen() {
+        activeSurfaceCount += 1
+        if Date().timeIntervalSince(lastFullRefreshAt) > 10 || state.latestSnapshot == nil {
+            refreshNow(mode: .full, forceDiscovery: false)
+        }
+    }
+
+    func surfaceDidClose() {
+        activeSurfaceCount = max(0, activeSurfaceCount - 1)
+    }
+
+    func selectActiveMonitor(_ id: UUID) {
+        guard config.monitors.contains(where: { $0.id == id }) else { return }
+        config.activeMonitorID = id
+        ConfigStore.save(config)
+        state = .loading
+        notifyStatusBar()
+        refreshNow(mode: .full, forceDiscovery: true)
+        restartPollingLoop()
+    }
+
+    func saveMonitor(_ item: MonitorItemConfig, makeActive: Bool = false) {
+        let oldActive = activeMonitor
+        if let idx = config.monitors.firstIndex(where: { $0.id == item.id }) {
+            config.monitors[idx] = item
+        } else {
+            config.monitors.append(item)
+        }
+        if makeActive {
+            config.activeMonitorID = item.id
+        }
+        ConfigStore.save(config)
+        if config.activeMonitorID == item.id {
+            notifyStatusBar()
+
+            let queryTargetChanged = oldActive.id != item.id
+                || oldActive.kind != item.kind
+                || oldActive.accountAddress != item.accountAddress
+                || oldActive.multicall3Address != item.multicall3Address
+                || oldActive.aeroOptions != item.aeroOptions
+                || oldActive.tokenBalanceOptions != item.tokenBalanceOptions
+                || oldActive.customCallOptions != item.customCallOptions
+
+            let needsNetworkRefresh = makeActive
+                || queryTargetChanged
+                || oldActive.rpcPool != item.rpcPool
+
+            if queryTargetChanged {
+                // Reset local block watermark (0) when switching monitor/account/chain/query params;
+                // NOTE: adding backup RPCs on the same chain keeps the local watermark so stale fast nodes are immediately skipped!
+                staleSkipNote = nil
+                state = .loading
+                notifyStatusBar()
+            }
+            if needsNetworkRefresh {
+                refreshNow(mode: .full, forceDiscovery: true)
+            }
+            if oldActive.refreshIntervalSeconds != item.refreshIntervalSeconds || makeActive {
+                restartPollingLoop()
+            }
+        }
+    }
+
+    func resetMonotonicWatermarkAndRefresh() {
+        staleSkipNote = nil
+        state = .loading
+        notifyStatusBar()
+        refreshNow(mode: .full, forceDiscovery: true)
+    }
+
+    @discardableResult
+    func addMonitor(from template: TemplateKind) -> MonitorItemConfig {
+        var item = MonitorItemConfig.fromTemplate(template)
+        let sameKindCount = config.monitors.filter { $0.kind == template }.count
+        if sameKindCount > 0 {
+            item.name = "\(item.name) #\(sameKindCount + 1)"
+        }
+        config.monitors.append(item)
+        ConfigStore.save(config)
+        return item
+    }
+
+    func deleteMonitor(_ id: UUID) {
+        guard config.monitors.count > 1 else { return }
+        config.monitors.removeAll { $0.id == id }
+        if config.activeMonitorID == id, let first = config.monitors.first {
+            config.activeMonitorID = first.id
+        }
+        ConfigStore.save(config)
+        state = .loading
+        refreshNow(mode: .full, forceDiscovery: true)
+        restartPollingLoop()
+    }
+
+    func refreshNow(mode: FetchMode? = nil, forceDiscovery: Bool = false) {
+        fetchTask?.cancel()
+        let monitor = activeMonitor
+        let previous = state.latestSnapshot
+
+        let effectiveMode: FetchMode
+        if let mode {
+            effectiveMode = mode
+        } else if forceDiscovery || previous == nil || activeSurfaceCount > 0 {
+            effectiveMode = .full
+        } else if Date().timeIntervalSince(lastFullRefreshAt) >= backgroundFullRefreshInterval {
+            effectiveMode = .full
+        } else {
+            effectiveMode = .lightweight
+        }
+
+        isRefreshing = true
+        if state == .idle {
+            state = .loading
+            notifyStatusBar()
+        }
+
+        let isManual = (mode == .full && forceDiscovery)
+        let startedAt = Date()
+
+        fetchTask = Task { [weak self] in
+            guard let self else { return }
+            let provider = MonitorProviderRegistry.provider(for: monitor.kind)
+            do {
+                let snapshot = try await provider.fetchSnapshot(
+                    config: monitor,
+                    mode: effectiveMode,
+                    lastSnapshot: previous,
+                    forceDiscovery: forceDiscovery
+                )
+                guard !Task.isCancelled else { return }
+                guard self.activeMonitor.id == monitor.id else { return }
+                if isManual {
+                    let elapsed = Date().timeIntervalSince(startedAt)
+                    if elapsed < 0.25 {
+                        try? await Task.sleep(for: .milliseconds(Int((0.25 - elapsed) * 1000)))
+                    }
+                }
+                self.state = .loaded(snapshot)
+                self.staleSkipNote = nil
+                self.lastFetchWasLightweight = (effectiveMode == .lightweight)
+                if effectiveMode == .full {
+                    self.lastFullRefreshAt = Date()
+                }
+                self.isRefreshing = false
+                self.notifyStatusBar()
+            } catch let poolErr as RPCPoolError {
+                guard !Task.isCancelled else { return }
+                guard self.activeMonitor.id == monitor.id else { return }
+                let last = self.state.latestSnapshot
+                if case .staleBlock = poolErr, let last {
+                    // Preserve higher-block snapshot; never roll back or falsely flash red immediately
+                    self.state = .loaded(last)
+                    self.staleSkipNote = poolErr.localizedDescription
+                } else {
+                    self.staleSkipNote = nil
+                    self.state = .failed(poolErr.localizedDescription, lastSnapshot: last)
+                }
+                self.isRefreshing = false
+                self.notifyStatusBar()
+            } catch {
+                guard !Task.isCancelled else { return }
+                guard self.activeMonitor.id == monitor.id else { return }
+                let last = self.state.latestSnapshot
+                self.staleSkipNote = nil
+                self.state = .failed(error.localizedDescription, lastSnapshot: last)
+                self.isRefreshing = false
+                self.notifyStatusBar()
+            }
+        }
+    }
+
+    func probeEndpoint(_ endpoint: RPCEndpoint, multicall3Address: String) async -> RPCEndpointProbeResult {
+        await RPCPoolClient.shared.probeEndpoint(endpoint, multicall3Address: multicall3Address)
+    }
+
+    func probeAllEnabled(pool: RPCPoolConfig, multicall3Address: String) async -> [UUID: RPCEndpointProbeResult] {
+        await RPCPoolClient.shared.probeAllEnabled(pool: pool, multicall3Address: multicall3Address)
+    }
+
+    func copySummaryToClipboard() {
+        guard let snap = state.latestSnapshot else { return }
+        var lines: [String] = [
+            "[\(activeMonitor.name)] \(snap.heroPrimaryValue)" + (snap.heroSecondaryValue.map { " (\($0))" } ?? ""),
+            "区块 #\(snap.blockNumber) (\(NumberFormatterUtil.formatRelativeAge(snap.blockAgeSeconds()))) · 节点 \(snap.usedRPCLabel)"
+        ]
+        if let rate = snap.dailyRateText {
+            lines.append("产出速率: \(rate)")
+        }
+        if let src = snap.priceSourceSummary {
+            lines.append("链上价格源: \(src)")
+        }
+        let showPosID = activeMonitor.statusBarDisplay.showPositionID
+        for pos in snap.aeroPositions {
+            let status = pos.inRange ? "区间内" : "超出区间"
+            let liq = pos.liquidityUSD.map { NumberFormatterUtil.formatUSD($0) } ?? "-"
+            let idPrefix = showPosID ? "#\(pos.tokenID) " : ""
+            lines.append("\(idPrefix)\(pos.token0Symbol)/\(pos.token1Symbol) (\(status)): 流动性 \(liq), 待领 \(NumberFormatterUtil.formatToken(pos.earnedReward))")
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n"), forType: .string)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                try service.register()
+            } else {
+                try service.unregister()
+            }
+            launchAtLoginNote = nil
+        } catch {
+            launchAtLoginNote = "开机自启需从 ChainBar.app 启动并在系统设置允许：\(error.localizedDescription)"
+        }
+        refreshLaunchAtLoginStatus()
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+    }
+
+    // MARK: - Private
+
+    private func restartPollingLoop() {
+        pollTask?.cancel()
+        let interval = max(5, activeMonitor.refreshIntervalSeconds)
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(2))
+                guard !Task.isCancelled, let self else { break }
+                if !self.isPausedForPower {
+                    self.refreshNow(mode: nil, forceDiscovery: false)
+                }
+            }
+        }
+    }
+
+    private func observePowerEvents() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let pauseNames: [Notification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification
+        ]
+        let resumeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification
+        ]
+        for name in pauseNames {
+            powerObservers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.isPausedForPower = true
+                        self?.fetchTask?.cancel()
+                    }
+                }
+            )
+        }
+        for name in resumeNames {
+            powerObservers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        let wasPaused = self.isPausedForPower
+                        self.isPausedForPower = false
+                        if wasPaused {
+                            self.refreshNow(mode: nil, forceDiscovery: false)
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    func notifyStatusBar() {
+        let display = activeMonitor.statusBarDisplay
+        switch state {
+        case .idle, .loading:
+            onStatusBarUpdate?("同步中…", .fresh, false, display)
+        case .loaded(let snap):
+            let fresh = snap.freshnessLevel(hasError: false)
+            let formatted = snap.formattedStatusBarText(using: display)
+            onStatusBarUpdate?(formatted, fresh, snap.statusBarBadgeWarning, display)
+        case .failed(_, let last):
+            if let last {
+                let formatted = last.formattedStatusBarText(using: display)
+                onStatusBarUpdate?("\(formatted) !", .critical, true, display)
+            } else {
+                onStatusBarUpdate?("RPC 断开", .critical, true, display)
+            }
+        }
+    }
+}

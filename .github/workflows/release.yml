@@ -1,0 +1,119 @@
+name: Release ChainBar
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 0.1.0)'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout ChainBar
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${{ github.event.inputs.version }}"
+            TAG="v${VER}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build ChainBar.app (arm64) & package zip
+        run: |
+          chmod +x build-app.sh
+          ./build-app.sh --version "${{ steps.ver.outputs.version }}" --zip
+
+      - name: Run built-in self-test
+        run: |
+          ./dist/ChainBar.app/Contents/MacOS/ChainBar --self-test
+
+      - name: Compute SHA-256
+        id: sha
+        run: |
+          ASSET="dist/ChainBar-v${{ steps.ver.outputs.version }}-arm64.zip"
+          SHA="$(shasum -a 256 "${ASSET}" | awk '{print $1}')"
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "${SHA}  $(basename "${ASSET}")" > "${ASSET}.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          ASSET="${{ steps.sha.outputs.asset }}"
+          SHA="${{ steps.sha.outputs.sha256 }}"
+          NOTES=$(cat <<EOF
+          ## ChainBar ${TAG} (macOS Apple Silicon)
+
+          - Pure Swift 6 + SwiftUI + AppKit native menu bar monitor
+          - 100% Multicall3 atomic queries & pure on-chain pool pricing (zero external price APIs)
+          - Multi-RPC pool racing (K-of-N / Race All / Failover / Random / Round-Robin) with strict \`blockNumber > localBlock\` monotonic guard
+          - SHA-256: \`${SHA}\`
+
+          ### Screenshots
+
+          | Menu Bar & Popover | Dashboard Overview |
+          | :---: | :---: |
+          | <img src="https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/screenshots/popover.png?raw=true" width="300" alt="Popover" /> | <img src="https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/screenshots/dashboard.png?raw=true" width="480" alt="Dashboard" /> |
+
+          | Multi-RPC Pool & Strategy | Status Bar & Popover Appearance |
+          | :---: | :---: |
+          | <img src="https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/screenshots/rpc-pool.png?raw=true" width="420" alt="RPC Pool" /> | <img src="https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/screenshots/appearance.png?raw=true" width="420" alt="Appearance" /> |
+
+          ### Install / Upgrade via Homebrew
+          \`\`\`bash
+          brew install --cask ethever/tap/chainbar
+          # or upgrade:
+          brew upgrade --cask chainbar
+          \`\`\`
+          EOF
+          )
+          EXTRA_ASSETS=()
+          for img in docs/screenshots/popover.png docs/screenshots/dashboard.png docs/screenshots/rpc-pool.png docs/screenshots/appearance.png; do
+            [[ -f "${img}" ]] && EXTRA_ASSETS+=("${img}")
+          done
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+              gh release upload "${TAG}" "${ASSET}" "${ASSET}.sha256" "${EXTRA_ASSETS[@]}" --clobber
+            else
+              echo "Release ${TAG} already exists; skipping upload to preserve existing SHA-256."
+            fi
+          else
+            gh release create "${TAG}" "${ASSET}" "${ASSET}.sha256" "${EXTRA_ASSETS[@]}" --title "ChainBar ${TAG}" --notes "${NOTES}"
+          fi
+
+      - name: Update Homebrew Tap Cask (optional, requires HOMEBREW_TAP_TOKEN secret)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          SHA="${{ steps.sha.outputs.sha256 }}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${{ github.repository_owner }}/homebrew-tap.git" tap_repo
+          cd tap_repo
+          sed -i '' -E "s/^  version \".*\"/  version \"${VER}\"/" Casks/chainbar.rb
+          sed -i '' -E "s/^  sha256 \".*\"/  sha256 \"${SHA}\"/" Casks/chainbar.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git add Casks/chainbar.rb
+            git commit -m "chainbar ${VER}"
+            git push origin HEAD
+          fi
