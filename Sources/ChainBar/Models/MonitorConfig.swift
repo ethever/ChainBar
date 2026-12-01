@@ -1098,6 +1098,56 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
     }
 }
 
+struct PinnedAeroPosition: Codable, Identifiable, Equatable, Sendable {
+    var tokenID: String
+    var poolAddress: String
+    var gaugeAddress: String
+    var token0Symbol: String
+    var token1Symbol: String
+    var decimals0: Int
+    var decimals1: Int
+    var tickSpacing: Int
+    /// true = Ethereum / Base Aero `earned(address, uint256[])`; false = Legacy Aerodrome `earned(address, uint256)`
+    var usesArrayEarned: Bool
+
+    var id: String { "\(gaugeAddress.lowercased())-\(tokenID)" }
+
+    init(
+        tokenID: String,
+        poolAddress: String,
+        gaugeAddress: String,
+        token0Symbol: String,
+        token1Symbol: String,
+        decimals0: Int = 18,
+        decimals1: Int = 18,
+        tickSpacing: Int = 0,
+        usesArrayEarned: Bool = true
+    ) {
+        self.tokenID = tokenID
+        self.poolAddress = poolAddress
+        self.gaugeAddress = gaugeAddress
+        self.token0Symbol = token0Symbol
+        self.token1Symbol = token1Symbol
+        self.decimals0 = decimals0
+        self.decimals1 = decimals1
+        self.tickSpacing = tickSpacing
+        self.usesArrayEarned = usesArrayEarned
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tokenID = try c.decode(String.self, forKey: .tokenID)
+        poolAddress = try c.decode(String.self, forKey: .poolAddress)
+        gaugeAddress = try c.decode(String.self, forKey: .gaugeAddress)
+        token0Symbol = try c.decodeIfPresent(String.self, forKey: .token0Symbol) ?? "T0"
+        token1Symbol = try c.decodeIfPresent(String.self, forKey: .token1Symbol) ?? "T1"
+        decimals0 = try c.decodeIfPresent(Int.self, forKey: .decimals0) ?? 18
+        decimals1 = try c.decodeIfPresent(Int.self, forKey: .decimals1) ?? 18
+        tickSpacing = try c.decodeIfPresent(Int.self, forKey: .tickSpacing) ?? 0
+        usesArrayEarned = try c.decodeIfPresent(Bool.self, forKey: .usesArrayEarned) ?? true
+    }
+}
+
 struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
     var id: UUID
     var enabled: Bool
@@ -1110,8 +1160,12 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
     var clFactoryAddress: String
     var positionManagerAddress: String
     var specificGaugeAddress: String
-    /// 为空数组时自动聚合该链下全部已质押 NFT；非空时仅跟踪勾选的 tokenID
+    /// 旧版兼容字段：已勾选的 NFT tokenIDs
     var selectedTokenIDs: [String]
+    /// 配置期扫描并勾选锁定的精确仓位绑定（运行期直连，绝不重复扫描 CLFactory 全厂！）
+    var pinnedPositions: [PinnedAeroPosition]
+    /// true 表示已进入配置期扫描模式（空 pinnedPositions 时运行期不扫厂，而是提示前往配置扫描）；false 仅用于旧版 config.json 升级后自动首次固化一次
+    var hasCompletedPositionScan: Bool
 
     init(
         id: UUID = UUID(),
@@ -1124,7 +1178,9 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
         clFactoryAddress: String,
         positionManagerAddress: String,
         specificGaugeAddress: String = "",
-        selectedTokenIDs: [String] = []
+        selectedTokenIDs: [String] = [],
+        pinnedPositions: [PinnedAeroPosition] = [],
+        hasCompletedPositionScan: Bool = true
     ) {
         self.id = id
         self.enabled = enabled
@@ -1137,6 +1193,8 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
         self.positionManagerAddress = positionManagerAddress
         self.specificGaugeAddress = specificGaugeAddress
         self.selectedTokenIDs = selectedTokenIDs
+        self.pinnedPositions = pinnedPositions
+        self.hasCompletedPositionScan = hasCompletedPositionScan
     }
 
     init(from decoder: Decoder) throws {
@@ -1161,6 +1219,9 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
         positionManagerAddress = decodedPM
         specificGaugeAddress = try c.decodeIfPresent(String.self, forKey: .specificGaugeAddress) ?? ""
         selectedTokenIDs = try c.decodeIfPresent([String].self, forKey: .selectedTokenIDs) ?? []
+        let decodedPinned = try c.decodeIfPresent([PinnedAeroPosition].self, forKey: .pinnedPositions) ?? []
+        pinnedPositions = decodedPinned
+        hasCompletedPositionScan = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedPositionScan) ?? !decodedPinned.isEmpty
     }
 
     static func presetBaseAerodrome(accountAddress: String = "") -> AeroChainSource {
@@ -1171,7 +1232,9 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
             multicall3Address: MonitorItemConfig.canonicalMulticall3,
             accountAddress: accountAddress,
             clFactoryAddress: AeroNetworkPreset.baseMainnet.defaultCLFactory,
-            positionManagerAddress: AeroNetworkPreset.baseMainnet.defaultPositionManager
+            positionManagerAddress: AeroNetworkPreset.baseMainnet.defaultPositionManager,
+            pinnedPositions: [],
+            hasCompletedPositionScan: true
         )
     }
 
@@ -1183,7 +1246,9 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
             multicall3Address: MonitorItemConfig.canonicalMulticall3,
             accountAddress: accountAddress,
             clFactoryAddress: AeroNetworkPreset.baseAerodromeLegacy.defaultCLFactory,
-            positionManagerAddress: AeroNetworkPreset.baseAerodromeLegacy.defaultPositionManager
+            positionManagerAddress: AeroNetworkPreset.baseAerodromeLegacy.defaultPositionManager,
+            pinnedPositions: [],
+            hasCompletedPositionScan: true
         )
     }
 
@@ -1195,7 +1260,9 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
             multicall3Address: MonitorItemConfig.canonicalMulticall3,
             accountAddress: accountAddress,
             clFactoryAddress: AeroNetworkPreset.ethereumMainnet.defaultCLFactory,
-            positionManagerAddress: AeroNetworkPreset.ethereumMainnet.defaultPositionManager
+            positionManagerAddress: AeroNetworkPreset.ethereumMainnet.defaultPositionManager,
+            pinnedPositions: [],
+            hasCompletedPositionScan: true
         )
     }
 
@@ -1212,8 +1279,12 @@ struct AeroTemplateOptions: Codable, Equatable, Sendable {
     var rewardSymbol: String = "AERO"
     var specificGaugeAddress: String = ""
     var pricePool: OnChainPricePoolConfig = .ethereumUniswapV4xAeroUSDC()
-    /// 主链已勾选的 NFT tokenIDs（空数组 = 自动聚合全部已质押仓位）
+    /// 旧版兼容字段：主链已勾选的 NFT tokenIDs
     var primarySelectedTokenIDs: [String] = []
+    /// 主链已扫描锁定的精确仓位绑定（运行期直连，零全厂扫描）
+    var primaryPinnedPositions: [PinnedAeroPosition] = []
+    /// true = 已完成配置扫描（新建默认 true）；旧版 config.json 解码默认为 false 触发一次性自动固化
+    var primaryHasCompletedPositionScan: Bool = true
     /// 额外聚合的跨链或多钱包 Aero / Aerodrome 仓位来源
     var extraSources: [AeroChainSource] = []
 
@@ -1236,6 +1307,9 @@ struct AeroTemplateOptions: Codable, Equatable, Sendable {
         specificGaugeAddress = try c.decodeIfPresent(String.self, forKey: .specificGaugeAddress) ?? ""
         pricePool = try c.decodeIfPresent(OnChainPricePoolConfig.self, forKey: .pricePool) ?? networkPreset.defaultPricePool
         primarySelectedTokenIDs = try c.decodeIfPresent([String].self, forKey: .primarySelectedTokenIDs) ?? []
+        let decodedPinned = try c.decodeIfPresent([PinnedAeroPosition].self, forKey: .primaryPinnedPositions) ?? []
+        primaryPinnedPositions = decodedPinned
+        primaryHasCompletedPositionScan = try c.decodeIfPresent(Bool.self, forKey: .primaryHasCompletedPositionScan) ?? !decodedPinned.isEmpty
         extraSources = try c.decodeIfPresent([AeroChainSource].self, forKey: .extraSources) ?? []
     }
 }
@@ -1439,7 +1513,9 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
                 clFactoryAddress: aeroOptions.clFactoryAddress,
                 positionManagerAddress: aeroOptions.positionManagerAddress,
                 specificGaugeAddress: aeroOptions.specificGaugeAddress,
-                selectedTokenIDs: aeroOptions.primarySelectedTokenIDs
+                selectedTokenIDs: aeroOptions.primarySelectedTokenIDs,
+                pinnedPositions: aeroOptions.primaryPinnedPositions,
+                hasCompletedPositionScan: aeroOptions.primaryHasCompletedPositionScan
             )
         ]
 

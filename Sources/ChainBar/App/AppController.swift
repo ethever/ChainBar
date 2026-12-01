@@ -236,6 +236,7 @@ final class AppController: ObservableObject {
                         try? await Task.sleep(for: .milliseconds(Int((0.25 - elapsed) * 1000)))
                     }
                 }
+                self.persistAutoPinnedIfNeeded(monitorID: monitor.id, autoPinned: snapshot.autoPinnedBySourceID)
                 self.state = .loaded(snapshot)
                 self.staleSkipNote = nil
                 self.lastFetchWasLightweight = (effectiveMode == .lightweight)
@@ -280,6 +281,33 @@ final class AppController: ObservableObject {
 
     func discoverStakedPositions(for source: AeroChainSource) async throws -> (positions: [DiscoveredStakedPosition], scannedGaugeCount: Int) {
         try await MonitorProviderRegistry.aeroProvider.discoverStakedPositions(for: source)
+    }
+
+    /// 一次性将旧版配置首次自动发现的仓位固化到 config.json，之后运行期永不重复扫厂
+    private func persistAutoPinnedIfNeeded(monitorID: UUID, autoPinned: [UUID: [PinnedAeroPosition]]) {
+        guard !autoPinned.isEmpty,
+              let mIdx = config.monitors.firstIndex(where: { $0.id == monitorID }) else {
+            return
+        }
+        var changed = false
+        if let primaryPins = autoPinned[monitorID] {
+            config.monitors[mIdx].aeroOptions.primaryPinnedPositions = primaryPins
+            config.monitors[mIdx].aeroOptions.primaryHasCompletedPositionScan = true
+            config.monitors[mIdx].aeroOptions.primarySelectedTokenIDs = primaryPins.map(\.tokenID)
+            changed = true
+        }
+        for eIdx in config.monitors[mIdx].aeroOptions.extraSources.indices {
+            let sid = config.monitors[mIdx].aeroOptions.extraSources[eIdx].id
+            if let extraPins = autoPinned[sid] {
+                config.monitors[mIdx].aeroOptions.extraSources[eIdx].pinnedPositions = extraPins
+                config.monitors[mIdx].aeroOptions.extraSources[eIdx].hasCompletedPositionScan = true
+                config.monitors[mIdx].aeroOptions.extraSources[eIdx].selectedTokenIDs = extraPins.map(\.tokenID)
+                changed = true
+            }
+        }
+        if changed {
+            ConfigStore.save(config)
+        }
     }
 
     func copySummaryToClipboard() {

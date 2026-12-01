@@ -119,12 +119,18 @@ struct ChainBarMain {
         let decodedAero = try! JSONDecoder().decode(AeroTemplateOptions.self, from: legacyAeroJSON)
         assert(decodedAero.primarySelectedTokenIDs.isEmpty && decodedAero.extraSources.isEmpty, "Legacy AeroTemplateOptions decode failed")
 
-        // Verify Base Aero unified contracts & automatic v0.1.5 -> v0.1.6 Base migration
+        // Verify Base Aero unified contracts & automatic v0.1.5 -> v0.1.6 Base migration + PinnedAeroPosition zero-scan state
         assert(AeroNetworkPreset.baseMainnet.defaultCLFactory == AeroNetworkPreset.baseAeroCLFactory, "Base Aero CLFactory mismatch")
         assert(AeroNetworkPreset.baseMainnet.defaultPositionManager == AeroNetworkPreset.baseAeroPositionManager, "Base Aero PM mismatch")
         let v015BaseSourceJSON = #"{"networkPreset":"base","clFactoryAddress":"0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A","positionManagerAddress":"0x827922686190790b37229fd06084350E74485b72"}"#.data(using: .utf8)!
         let migratedBaseSrc = try! JSONDecoder().decode(AeroChainSource.self, from: v015BaseSourceJSON)
         assert(migratedBaseSrc.clFactoryAddress == AeroNetworkPreset.baseAeroCLFactory && migratedBaseSrc.positionManagerAddress == AeroNetworkPreset.baseAeroPositionManager, "v0.1.5 Base source migration failed")
+        assert(!migratedBaseSrc.hasCompletedPositionScan && migratedBaseSrc.pinnedPositions.isEmpty, "Legacy unpinned source must trigger one-time auto-pin")
+        let freshBaseSrc = AeroChainSource.presetBaseAerodrome()
+        assert(freshBaseSrc.hasCompletedPositionScan && freshBaseSrc.pinnedPositions.isEmpty, "Newly added Base source must NOT scan factory at runtime until user clicks Scan")
+        let pin = PinnedAeroPosition(tokenID: "10240", poolAddress: "0xd661623947EF2Ead12D577b47021C167d163B0c5", gaugeAddress: "0x9De929252c9017FE8A4Cd5986475a658aD87Ce33", token0Symbol: "USDC", token1Symbol: "WETH", decimals0: 6, decimals1: 18, tickSpacing: 50, usesArrayEarned: true)
+        let pinRoundTrip = try! JSONDecoder().decode(PinnedAeroPosition.self, from: try! JSONEncoder().encode(pin))
+        assert(pinRoundTrip == pin, "PinnedAeroPosition Codable round-trip failed")
 
         // Verify StatusBarDisplayOptions mix-and-match combinations + cat icons (Issue #4) + top-large stacked layout (Issue #8)
         assert(StatusBarIconStyle.catFill.sfSymbol(for: .aeroRewards) == "cat.fill", "cat.fill icon style mismatch")

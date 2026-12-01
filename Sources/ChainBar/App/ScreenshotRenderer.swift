@@ -68,24 +68,43 @@ enum ScreenshotRenderer {
         let framedDash = frameDesktopWindow(windowRep: dashRep, title: "ChainBar")
         writePNG(framedDash, to: outDir.appendingPathComponent("dashboard.png"))
 
-        // 3. Main Window — Settings Screenshot (Status Bar & Popover Appearance)
-        let settingsVM = MainWindowViewModel(controller: controller, initialTab: .settings)
+        // 3. Main Window — Settings Screenshot (Grouped Tab ③: Status Bar Appearance + Pipeline Diagram)
+        let appearanceVM = MainWindowViewModel(controller: controller, initialTab: .settings, initialSettingsTab: .appearance)
+        let appearanceView = MainWindowView(
+            controller: controller,
+            vm: appearanceVM,
+            onQuit: {}
+        )
+        let appearanceRep = captureSwiftUIView(
+            appearanceView,
+            fixedWidth: 900,
+            fixedHeight: 760,
+            appearance: lightAppearance,
+            includeWindowToolbarChrome: true,
+            scrollOffsetY: 0
+        )
+        let framedAppearance = frameDesktopWindow(windowRep: appearanceRep, title: "ChainBar — 外观配置")
+        writePNG(framedAppearance, to: outDir.appendingPathComponent("appearance.png"))
+
+        // 4. Main Window — Settings Screenshot (Grouped Tab ①: Unified Chains, Pinned Positions & RPC Pool + Pipeline Diagram)
+        let sourcesVM = MainWindowViewModel(controller: controller, initialTab: .settings, initialSettingsTab: .sources)
+        sourcesVM.expandedRPCChainIDs.insert(controller.activeMonitor.id)
         if demoPoolEndpoints.count >= 3 {
-            settingsVM.probeResults[demoPoolEndpoints[0].id] = RPCEndpointProbeResult(
+            sourcesVM.probeResults[demoPoolEndpoints[0].id] = RPCEndpointProbeResult(
                 endpointID: demoPoolEndpoints[0].id,
                 success: true,
                 message: "Chain 1 · #26513816 (6秒前) · MC3 · 5ms",
                 blockNumber: 26513816,
                 latencyMs: 5
             )
-            settingsVM.probeResults[demoPoolEndpoints[1].id] = RPCEndpointProbeResult(
+            sourcesVM.probeResults[demoPoolEndpoints[1].id] = RPCEndpointProbeResult(
                 endpointID: demoPoolEndpoints[1].id,
                 success: true,
                 message: "Chain 1 · #26513816 (6秒前) · MC3 · 118ms",
                 blockNumber: 26513816,
                 latencyMs: 118
             )
-            settingsVM.probeResults[demoPoolEndpoints[2].id] = RPCEndpointProbeResult(
+            sourcesVM.probeResults[demoPoolEndpoints[2].id] = RPCEndpointProbeResult(
                 endpointID: demoPoolEndpoints[2].id,
                 success: true,
                 message: "Chain 1 · #26513815 (18秒前) · MC3 · 164ms",
@@ -93,37 +112,20 @@ enum ScreenshotRenderer {
                 latencyMs: 164
             )
         }
-        let appearanceView = MainWindowView(
-            controller: controller,
-            vm: settingsVM,
-            onQuit: {}
-        )
-        let appearanceRep = captureSwiftUIView(
-            appearanceView,
-            fixedWidth: 880,
-            fixedHeight: 740,
-            appearance: lightAppearance,
-            includeWindowToolbarChrome: true,
-            scrollOffsetY: 165
-        )
-        let framedAppearance = frameDesktopWindow(windowRep: appearanceRep, title: "ChainBar — 外观配置")
-        writePNG(framedAppearance, to: outDir.appendingPathComponent("appearance.png"))
-
-        // 4. Main Window — Settings Screenshot (Multi-RPC Pool & Monotonic Block Strategy)
         let rpcPoolView = MainWindowView(
             controller: controller,
-            vm: settingsVM,
+            vm: sourcesVM,
             onQuit: {}
         )
         let rpcPoolRep = captureSwiftUIView(
             rpcPoolView,
-            fixedWidth: 880,
-            fixedHeight: 740,
+            fixedWidth: 900,
+            fixedHeight: 780,
             appearance: lightAppearance,
             includeWindowToolbarChrome: true,
-            scrollOffsetY: 1005
+            scrollOffsetY: 0
         )
-        let framedRPCPool = frameDesktopWindow(windowRep: rpcPoolRep, title: "ChainBar — 多 RPC 节点池")
+        let framedRPCPool = frameDesktopWindow(windowRep: rpcPoolRep, title: "ChainBar — 仓位与链配置")
         writePNG(framedRPCPool, to: outDir.appendingPathComponent("rpc-pool.png"))
 
         print("SCREENSHOTS_OK: \(outDir.path)/{popover,dashboard,appearance,rpc-pool}.png")
@@ -147,8 +149,35 @@ enum ScreenshotRenderer {
         aeroDisplay.showAddressInPopover = false
         aeroDisplay.showPositionID = false
 
-        let baseSource = AeroChainSource.presetBaseAerodrome()
+        var baseSource = AeroChainSource.presetBaseAerodrome()
+        baseSource.pinnedPositions = [
+            PinnedAeroPosition(
+                tokenID: "20488",
+                poolAddress: "0xa4FDd479eda160671636e2eCF8f993Cbf86258a8",
+                gaugeAddress: "0x4F09bAb2f0E15e2A078A227FE1537665F55b8360",
+                token0Symbol: "USDC",
+                token1Symbol: "AERO",
+                decimals0: 6,
+                decimals1: 18,
+                tickSpacing: 100,
+                usesArrayEarned: true
+            )
+        ]
         var aeroOpts = AeroTemplateOptions()
+        aeroOpts.primaryPinnedPositions = [
+            PinnedAeroPosition(
+                tokenID: "10240",
+                poolAddress: "0xd661623947EF2Ead12D577b47021C167d163B0c5",
+                gaugeAddress: "0x9De929252c9017FE8A4Cd5986475a658aD87Ce33",
+                token0Symbol: "USDC",
+                token1Symbol: "WETH",
+                decimals0: 6,
+                decimals1: 18,
+                tickSpacing: 50,
+                usesArrayEarned: true
+            )
+        ]
+        aeroOpts.primaryHasCompletedPositionScan = true
         aeroOpts.pricePool = .baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1.0, crossChain: true)
         aeroOpts.extraSources = [baseSource]
 

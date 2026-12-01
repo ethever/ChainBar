@@ -23,21 +23,6 @@ actor AeroRewardsProvider: MonitorProvider {
         let pairs: [PoolGaugePair]
     }
 
-    private enum FastEarnedStrategy: Sendable {
-        /// Gauge-level earned(address) + deferredEmissions(address). ONLY used when NO subset tokenID filter is active!
-        case directAddress
-        /// Per-tokenID earned(address, uint256[]) (Ethereum Aero style)
-        case perTokenArray([String])
-        /// Per-tokenID earned(address, uint256) (Base Aerodrome style)
-        case perTokenSingle([String])
-    }
-
-    private struct FastGaugeTarget: Sendable {
-        let gaugeAddress: String
-        let strategy: FastEarnedStrategy
-        let includeDeferred: Bool
-    }
-
     private struct SourceFetchResult: Sendable {
         let sourceKey: String
         let source: AeroChainSource
@@ -50,9 +35,12 @@ actor AeroRewardsProvider: MonitorProvider {
         let anyOutOfRange: Bool
         let positions: [AeroPositionDetail]
         let dailyAeroRate: Double?
-        let scannedGaugeCount: Int
         let inlinePriceUSD: Double?
         let latencyMs: Int
+        /// Populated ONLY on one-time legacy v0.1.x auto-pin migration (nil on normal pinned runtime fetches)
+        let autoPinnedPositions: [PinnedAeroPosition]?
+        /// Clear user-facing hint if this chain source has not been scanned/pinned in Settings yet
+        let guidanceNote: String?
     }
 
     private enum SingleSourceOutcome: Sendable {
@@ -63,7 +51,6 @@ actor AeroRewardsProvider: MonitorProvider {
 
     private var pairDiscoveryCache: [String: PairCacheEntry] = [:]
     private var gaugeMetaCache: [String: DiscoveredGauge] = [:]
-    private var activeGaugeCache: [String: [FastGaugeTarget]] = [:]
     private var lastSourceResults: [UUID: [UUID: SourceFetchResult]] = [:]
     private var lastKnownPriceUSD: [UUID: Double] = [:]
     private let discoveryTTL: TimeInterval = 600 // 10 min
@@ -72,9 +59,9 @@ actor AeroRewardsProvider: MonitorProvider {
         "USDC", "USDT", "DAI", "USDS", "USDBC", "CRVUSD", "GHO", "LUSD", "FRAX", "PYUSD", "USDC.E"
     ]
 
-    // MARK: - Public Position Scanner (Issue #7: Staked Gauge NFTs Only)
+    // MARK: - Config-Time Position Scanner (ONLY called when user clicks Scan in Settings, or once for legacy migration)
 
-    /// 扫描指定链来源上该钱包已质押在 Gauge 中的全部 NFT 仓位，供用户在设置页勾选多选
+    /// 扫描指定链来源上该钱包已质押在 Gauge 中的全部 NFT 仓位，供用户在设置页勾选并持久化锁定
     func discoverStakedPositions(for source: AeroChainSource) async throws -> (positions: [DiscoveredStakedPosition], scannedGaugeCount: Int) {
         let account = try ABICodec.normalizeAddress(source.accountAddress)
         let positionManager = try ABICodec.normalizeAddress(source.positionManagerAddress)
@@ -127,7 +114,7 @@ actor AeroRewardsProvider: MonitorProvider {
         }
         guard !activePairs.isEmpty else { return ([], pairs.count) }
 
-        // 2. Fetch pool/token metadata ONLY for active gauges (massive speedup!)
+        // 2. Fetch pool/token metadata ONLY for active gauges
         let resolvedMeta = try await resolveMetadataForPairs(
             preferredClient: winnerClient,
             poolConfig: scanPool,
@@ -193,18 +180,26 @@ actor AeroRewardsProvider: MonitorProvider {
                 posHex: posHex,
                 sqrtP: q.sqrtP,
                 currentTick: q.currentTick,
-                gauge: q.gauge
+                symbol0: q.gauge.symbol0,
+                symbol1: q.gauge.symbol1,
+                decimals0: q.gauge.decimals0,
+                decimals1: q.gauge.decimals1
             )
 
+            let usesArray: Bool
             let posEarned: Double
             if let hex = earnArrHex, let v = try? ABICodec.decodeUInt256Scaled(hexResult: hex, decimals: 18) {
                 posEarned = v
+                usesArray = true
             } else if let hex = earnSingleHex, let v = try? ABICodec.decodeUInt256Scaled(hexResult: hex, decimals: 18) {
                 posEarned = v
+                usesArray = false
             } else if q.tokenCountInGauge == 1, let direct = q.earnedDirect {
                 posEarned = direct
+                usesArray = true
             } else {
                 posEarned = 0
+                usesArray = true
             }
 
             discovered.append(DiscoveredStakedPosition(
@@ -214,10 +209,13 @@ actor AeroRewardsProvider: MonitorProvider {
                 gaugeAddress: q.gauge.gaugeAddress,
                 token0Symbol: q.gauge.symbol0,
                 token1Symbol: q.gauge.symbol1,
+                decimals0: q.gauge.decimals0,
+                decimals1: q.gauge.decimals1,
                 tickSpacing: q.gauge.tickSpacing,
                 inRange: geom.inRange,
                 liquidityUSD: geom.liquidityUSD,
-                earnedReward: posEarned
+                earnedReward: posEarned,
+                usesArrayEarned: usesArray
             ))
         }
 
@@ -230,7 +228,7 @@ actor AeroRewardsProvider: MonitorProvider {
         return (discovered, pairs.count)
     }
 
-    // MARK: - Main Aggregated Fetch (Multi-Chain + Multi-Position + Cross-Chain Price)
+    // MARK: - Runtime Aggregated Fetch (ZERO Factory Scanning — Direct Pinned Multicall3!)
 
     func fetchSnapshot(
         config: MonitorItemConfig,
@@ -285,8 +283,7 @@ actor AeroRewardsProvider: MonitorProvider {
                             mode: mode,
                             priorHead: priorHead,
                             priorCached: priorCached,
-                            piggybackPricePool: piggybackPool,
-                            forceDiscovery: forceDiscovery
+                            piggybackPricePool: piggybackPool
                         )
                         return (idx, .fresh(res))
                     } catch let poolErr as RPCPoolError {
@@ -312,6 +309,8 @@ actor AeroRewardsProvider: MonitorProvider {
         var staleErrors: [RPCPoolError] = []
         var hardErrors: [(AeroChainSource, Error)] = []
         var partialWarnings: [String] = []
+        var guidanceNotes: [String] = []
+        var autoPinnedMap: [UUID: [PinnedAeroPosition]] = [:]
 
         for idx in 0..<sources.count {
             guard let outcome = outcomesByIndex[idx] else { continue }
@@ -322,9 +321,18 @@ actor AeroRewardsProvider: MonitorProvider {
                 var map = lastSourceResults[config.id] ?? [:]
                 map[res.source.id] = res
                 lastSourceResults[config.id] = map
+                if let autoPinned = res.autoPinnedPositions {
+                    autoPinnedMap[res.source.id] = autoPinned
+                }
+                if let guide = res.guidanceNote {
+                    guidanceNotes.append(guide)
+                }
             case .reusedStale(let cached, let err):
                 orderedResults.append(cached)
                 staleErrors.append(err)
+                if let guide = cached.guidanceNote {
+                    guidanceNotes.append(guide)
+                }
             case .failed(let src, let err):
                 if let poolErr = err as? RPCPoolError, case .staleBlock = poolErr {
                     staleErrors.append(poolErr)
@@ -338,7 +346,6 @@ actor AeroRewardsProvider: MonitorProvider {
             }
         }
 
-        // If ZERO sources produced a fresh block:
         if freshCount == 0 {
             if let firstHard = hardErrors.first {
                 throw firstHard.1
@@ -349,7 +356,6 @@ actor AeroRewardsProvider: MonitorProvider {
             throw RPCPoolError.allEndpointsFailed("未能获取到有效链上数据")
         }
 
-        // Aggregate across all resolved sources
         var totalEarned = 0.0
         var totalDeferred = 0.0
         var totalLiquidityUSD = 0.0
@@ -359,7 +365,6 @@ actor AeroRewardsProvider: MonitorProvider {
         var chainHeads: [ChainSourceHead] = []
         var totalDailyAero = 0.0
         var hasDailyAero = false
-        var totalScannedGauges = 0
         var inlinePriceUSD: Double? = nil
 
         for r in orderedResults {
@@ -378,7 +383,6 @@ actor AeroRewardsProvider: MonitorProvider {
                 totalDailyAero += d
                 hasDailyAero = true
             }
-            totalScannedGauges += r.scannedGaugeCount
             if inlinePriceUSD == nil, let p = r.inlinePriceUSD {
                 inlinePriceUSD = p
             }
@@ -387,7 +391,6 @@ actor AeroRewardsProvider: MonitorProvider {
         let grandTotalAERO = totalEarned + totalDeferred
         let symbol = opts.rewardSymbol.isEmpty ? "AERO" : opts.rewardSymbol
 
-        // Resolve AERO USD price (piggybacked same-chain OR cross-chain / actual-balance Quoter!)
         let aeroPriceUSD: Double?
         if pricePool.poolType == .disabled {
             aeroPriceUSD = nil
@@ -441,8 +444,8 @@ actor AeroRewardsProvider: MonitorProvider {
 
         var metrics: [KeyMetric] = []
         let positionSecondary = chainHeads.count > 1
-            ? "\(allPositions.count) 个仓位 · \(chainHeads.count) 条链"
-            : "\(allPositions.count) 个仓位"
+            ? "\(allPositions.count) 个已锁定仓位 · \(chainHeads.count) 条链"
+            : "\(allPositions.count) 个已锁定仓位"
         if hasLiquidityUSD {
             metrics.append(KeyMetric(
                 label: "质押流动性",
@@ -451,7 +454,7 @@ actor AeroRewardsProvider: MonitorProvider {
             ))
         } else {
             metrics.append(KeyMetric(
-                label: "质押仓位数",
+                label: "已锁定仓位",
                 value: "\(allPositions.count)",
                 secondary: chainHeads.count > 1 ? "\(chainHeads.count) 条链" : nil
             ))
@@ -478,20 +481,18 @@ actor AeroRewardsProvider: MonitorProvider {
             ))
         }
 
-        // Choose representative top-level head (primary source preferred)
         let primaryRes = orderedResults[0]
-        let hasAnySelectionFilter = sources.contains(where: { !$0.selectedTokenIDs.isEmpty })
         let finalNote: String? = {
+            var notes: [String] = []
             if !partialWarnings.isEmpty {
-                return "⚠ " + partialWarnings.joined(separator: "；")
+                notes.append("⚠ " + partialWarnings.joined(separator: "；"))
             }
-            if allPositions.isEmpty {
-                if hasAnySelectionFilter {
-                    return "已勾选的 NFT 仓位当前未在 Gauge 中质押（已扫描 \(totalScannedGauges) 个活跃 Gauge）"
-                }
-                return "未在该地址发现质押中的 Aero 流动性仓位（已扫描 \(totalScannedGauges) 个活跃 Gauge）"
+            if !guidanceNotes.isEmpty {
+                notes.append(guidanceNotes.joined(separator: "；"))
+            } else if allPositions.isEmpty {
+                notes.append("尚未锁定任何质押仓位，请前往「配置 → 仓位与链」点击「扫描链上仓位」并勾选。")
             }
-            return nil
+            return notes.isEmpty ? nil : notes.joined(separator: "\n")
         }()
 
         return MonitorSnapshot(
@@ -519,6 +520,7 @@ actor AeroRewardsProvider: MonitorProvider {
             metrics: metrics,
             aeroPositions: allPositions,
             chainHeads: chainHeads,
+            autoPinnedBySourceID: autoPinnedMap,
             note: finalNote
         )
     }
@@ -547,7 +549,6 @@ actor AeroRewardsProvider: MonitorProvider {
                 ? MonitorItemConfig.canonicalMulticall3
                 : fallbackMulticall3
         }
-        // Price lookup should never fail with staleBlock if target chain hasn't minted a new block yet
         targetPool.requireMonotonicBlock = false
 
         guard let outcome = try? await RPCPoolClient.shared.executeMulticallWithHead(
@@ -563,7 +564,7 @@ actor AeroRewardsProvider: MonitorProvider {
         return ABICodec.decodePricePoolUSD(hexResult: hex, pool: pricePool, actualBalance: actualBalance)
     }
 
-    // MARK: - Single Source Fetch (Lightweight + Full)
+    // MARK: - Single Source Direct Pinned Fetch (3-State Machine)
 
     private func fetchSingleSource(
         monitorID: UUID,
@@ -571,26 +572,72 @@ actor AeroRewardsProvider: MonitorProvider {
         mode: FetchMode,
         priorHead: ChainSourceHead?,
         priorCached: SourceFetchResult?,
-        piggybackPricePool: OnChainPricePoolConfig?,
-        forceDiscovery: Bool
+        piggybackPricePool: OnChainPricePoolConfig?
     ) async throws -> SourceFetchResult {
         let account = try ABICodec.normalizeAddress(source.accountAddress)
-        let selectedKey = source.selectedTokenIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.sorted().joined(separator: ",")
-        let sourceKey = "\(monitorID.uuidString)|\(source.id.uuidString)|\(source.rpcPool.cacheIdentity)|\(account)|\(selectedKey)"
         let minBlock = priorHead?.blockNumber ?? 0
         let expectedChain = priorHead?.chainID
 
+        // Resolve which pinned positions to query:
+        // State 1: Already pinned in config.json -> ZERO factory scanning ever!
+        // State 2: Explicitly scanned/created without pinned positions -> ZERO factory scanning, show guidance!
+        // State 3: Legacy v0.1.x upgrade (hasCompletedPositionScan == false) -> auto-discover ONCE & return for persistence!
+        let pinned: [PinnedAeroPosition]
+        var newlyAutoPinned: [PinnedAeroPosition]? = nil
+
+        if !source.pinnedPositions.isEmpty {
+            pinned = source.pinnedPositions
+        } else if !source.hasCompletedPositionScan {
+            let (discovered, _) = try await discoverStakedPositions(for: source)
+            let selectedSet = Set(
+                source.selectedTokenIDs
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+            let filtered = selectedSet.isEmpty
+                ? discovered
+                : discovered.filter { selectedSet.contains($0.tokenID) }
+            pinned = filtered.map { $0.toPinnedPosition() }
+            newlyAutoPinned = pinned
+        } else {
+            // State 2: Unpinned new source -> do NOT scan factory at runtime!
+            return try await fetchUnpinnedHeadOnly(
+                monitorID: monitorID,
+                source: source,
+                account: account,
+                piggybackPricePool: piggybackPricePool,
+                minBlock: minBlock,
+                expectedChain: expectedChain,
+                autoPinned: nil,
+                guidance: "「\(source.displayBadge)」尚未扫描锁定仓位，请前往「配置 → 仓位与链」点击「扫描链上仓位」并勾选。"
+            )
+        }
+
+        if pinned.isEmpty {
+            return try await fetchUnpinnedHeadOnly(
+                monitorID: monitorID,
+                source: source,
+                account: account,
+                piggybackPricePool: piggybackPricePool,
+                minBlock: minBlock,
+                expectedChain: expectedChain,
+                autoPinned: newlyAutoPinned,
+                guidance: "「\(source.displayBadge)」未发现已质押 NFT 仓位，可在「配置 → 仓位与链」中随时重新扫描。"
+            )
+        }
+
+        let pinnedKey = pinned.map(\.id).sorted().joined(separator: ",")
+        let sourceKey = "\(monitorID.uuidString)|\(source.id.uuidString)|\(source.rpcPool.cacheIdentity)|\(account)|\(pinnedKey)"
+
         if mode == .lightweight,
-           !forceDiscovery,
+           newlyAutoPinned == nil,
            let priorCached,
-           priorCached.sourceKey == sourceKey,
-           let targets = activeGaugeCache[sourceKey],
-           !targets.isEmpty {
-            return try await fetchSourceLightweight(
+           priorCached.sourceKey == sourceKey {
+            return try await fetchPinnedLightweight(
                 sourceKey: sourceKey,
                 source: source,
                 account: account,
-                targets: targets,
+                pinned: pinned,
                 prior: priorCached,
                 piggybackPricePool: piggybackPricePool,
                 minBlock: minBlock,
@@ -598,22 +645,85 @@ actor AeroRewardsProvider: MonitorProvider {
             )
         }
 
-        return try await fetchSourceFull(
+        return try await fetchPinnedFull(
             sourceKey: sourceKey,
             source: source,
             account: account,
+            pinned: pinned,
             piggybackPricePool: piggybackPricePool,
             minBlock: minBlock,
             expectedChain: expectedChain,
-            forceDiscovery: forceDiscovery
+            autoPinned: newlyAutoPinned
         )
     }
 
-    private func fetchSourceLightweight(
+    private func fetchUnpinnedHeadOnly(
+        monitorID: UUID,
+        source: AeroChainSource,
+        account: String,
+        piggybackPricePool: OnChainPricePoolConfig?,
+        minBlock: UInt64,
+        expectedChain: UInt64?,
+        autoPinned: [PinnedAeroPosition]?,
+        guidance: String
+    ) async throws -> SourceFetchResult {
+        let mc3 = source.multicall3Address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? MonitorItemConfig.canonicalMulticall3
+            : source.multicall3Address
+
+        var calls: [Multicall3Call] = []
+        if let pPool = piggybackPricePool, let pCall = ABICodec.pricePoolCall(for: pPool) {
+            calls.append(pCall)
+        }
+        let outcome = try await RPCPoolClient.shared.executeMulticallWithHead(
+            pool: source.rpcPool,
+            multicall3Address: mc3,
+            calls: calls,
+            blockTag: "latest",
+            minBlockNumber: minBlock,
+            expectedChainID: expectedChain
+        )
+        let inlinePrice = piggybackPricePool.flatMap { pPool in
+            outcome.results.first.flatMap { ABICodec.decodePricePoolUSD(hexResult: $0, pool: pPool) }
+        }
+        let head = outcome.head
+        let chainHead = ChainSourceHead(
+            sourceID: source.id,
+            label: source.displayBadge,
+            chainID: head.chainID,
+            blockNumber: head.blockNumber,
+            blockTimestamp: head.blockTimestamp,
+            usedMulticall3: head.usedMulticall3,
+            usedRPCURL: outcome.winner.url,
+            usedRPCLabel: outcome.winner.displayLabel,
+            latencyMs: outcome.latencyMs
+        )
+        return SourceFetchResult(
+            sourceKey: "\(monitorID.uuidString)|\(source.id.uuidString)|\(account)|empty",
+            source: source,
+            chainHead: chainHead,
+            usedRPCURL: outcome.winner.url,
+            earned: 0,
+            deferred: 0,
+            liquidityUSD: 0,
+            hasLiquidityUSD: false,
+            anyOutOfRange: false,
+            positions: [],
+            dailyAeroRate: nil,
+            inlinePriceUSD: inlinePrice,
+            latencyMs: outcome.latencyMs,
+            autoPinnedPositions: autoPinned,
+            guidanceNote: guidance
+        )
+    }
+
+    // MARK: - Ultra-Fast Lightweight Pinned Tick (1 tiny atomic Multicall3!)
+
+    private func fetchPinnedLightweight(
         sourceKey: String,
         source: AeroChainSource,
         account: String,
-        targets: [FastGaugeTarget],
+        pinned: [PinnedAeroPosition],
         prior: SourceFetchResult,
         piggybackPricePool: OnChainPricePoolConfig?,
         minBlock: UInt64,
@@ -625,33 +735,20 @@ actor AeroRewardsProvider: MonitorProvider {
             : source.multicall3Address
 
         var calls: [Multicall3Call] = []
-        var callPlan: [(gaugeLower: String, strategy: FastEarnedStrategy, includeDeferred: Bool)] = []
-
-        for t in targets {
-            switch t.strategy {
-            case .directAddress:
-                calls.append(Multicall3Call(target: t.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddress, words: [addrWord])))
-                if t.includeDeferred {
-                    calls.append(Multicall3Call(target: t.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
-                }
-            case .perTokenArray(let tids):
-                for tid in tids {
-                    let data = try ABICodec.encodeEarnedSingleTokenArray(account: account, tokenID: tid)
-                    calls.append(Multicall3Call(target: t.gaugeAddress, callData: data))
-                }
-                if t.includeDeferred {
-                    calls.append(Multicall3Call(target: t.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
-                }
-            case .perTokenSingle(let tids):
-                for tid in tids {
-                    let tidWord = try ABICodec.encodeDecimalUInt256Word(tid)
-                    calls.append(Multicall3Call(target: t.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddressTokenId, words: [addrWord, tidWord])))
-                }
-                if t.includeDeferred {
-                    calls.append(Multicall3Call(target: t.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
-                }
+        for p in pinned {
+            if p.usesArrayEarned {
+                let data = try ABICodec.encodeEarnedSingleTokenArray(account: account, tokenID: p.tokenID)
+                calls.append(Multicall3Call(target: p.gaugeAddress, callData: data))
+            } else {
+                let tidWord = try ABICodec.encodeDecimalUInt256Word(p.tokenID)
+                calls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddressTokenId, words: [addrWord, tidWord])))
             }
-            callPlan.append((t.gaugeAddress.lowercased(), t.strategy, t.includeDeferred))
+        }
+
+        let uniqueGauges = Array(Set(pinned.map { $0.gaugeAddress.lowercased() })).sorted()
+        let deferredStartIdx = calls.count
+        for g in uniqueGauges {
+            calls.append(Multicall3Call(target: g, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
         }
 
         let priceCallIndex: Int?
@@ -673,35 +770,18 @@ actor AeroRewardsProvider: MonitorProvider {
         let head = outcome.head
         let res = outcome.results
 
-        var idx = 0
         var totalEarned = 0.0
-        var totalDeferred = 0.0
-        var perGaugeEarned: [String: Double] = [:]
         var perTokenEarned: [String: Double] = [:]
+        for (i, p) in pinned.enumerated() {
+            let v = res[i].flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
+            totalEarned += v
+            perTokenEarned[p.id] = v
+        }
 
-        for plan in callPlan {
-            switch plan.strategy {
-            case .directAddress:
-                let earn = res[idx].flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
-                idx += 1
-                totalEarned += earn
-                perGaugeEarned[plan.gaugeLower] = earn
-            case .perTokenArray(let tids), .perTokenSingle(let tids):
-                var sum = 0.0
-                for tid in tids {
-                    let v = res[idx].flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
-                    idx += 1
-                    sum += v
-                    perTokenEarned["\(plan.gaugeLower)|\(tid)"] = v
-                }
-                totalEarned += sum
-                perGaugeEarned[plan.gaugeLower] = sum
-            }
-            if plan.includeDeferred {
-                let defe = res[idx].flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
-                idx += 1
-                totalDeferred += defe
-            }
+        var totalDeferred = 0.0
+        for (i, _) in uniqueGauges.enumerated() {
+            let defe = res[deferredStartIdx + i].flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
+            totalDeferred += defe
         }
 
         let inlinePrice = priceCallIndex.flatMap { i in
@@ -709,18 +789,8 @@ actor AeroRewardsProvider: MonitorProvider {
         }
 
         let updatedPositions = prior.positions.map { pos -> AeroPositionDetail in
-            let gLower = pos.gaugeAddress.lowercased()
-            let freshPosEarned: Double? = {
-                if let exact = perTokenEarned["\(gLower)|\(pos.tokenID)"] {
-                    return exact
-                }
-                let sameGaugeCount = prior.positions.filter { $0.gaugeAddress.caseInsensitiveCompare(pos.gaugeAddress) == .orderedSame }.count
-                if sameGaugeCount == 1 {
-                    return perGaugeEarned[gLower]
-                }
-                return nil
-            }()
-            if let freshPosEarned {
+            let key = "\(pos.gaugeAddress.lowercased())-\(pos.tokenID)"
+            if let freshEarned = perTokenEarned[key] {
                 return AeroPositionDetail(
                     chainID: pos.chainID,
                     chainLabel: pos.chainLabel,
@@ -741,7 +811,7 @@ actor AeroRewardsProvider: MonitorProvider {
                     currentPrice: pos.currentPrice,
                     rangeMinPrice: pos.rangeMinPrice,
                     rangeMaxPrice: pos.rangeMaxPrice,
-                    earnedReward: freshPosEarned,
+                    earnedReward: freshEarned,
                     deferredReward: prior.positions.count == 1 ? totalDeferred : pos.deferredReward
                 )
             }
@@ -772,220 +842,120 @@ actor AeroRewardsProvider: MonitorProvider {
             anyOutOfRange: prior.anyOutOfRange,
             positions: updatedPositions,
             dailyAeroRate: prior.dailyAeroRate,
-            scannedGaugeCount: prior.scannedGaugeCount,
             inlinePriceUSD: inlinePrice,
-            latencyMs: outcome.latencyMs
+            latencyMs: outcome.latencyMs,
+            autoPinnedPositions: nil,
+            guidanceNote: nil
         )
     }
 
-    private func fetchSourceFull(
+    // MARK: - Ultra-Fast Direct Pinned Full Refresh (1 atomic Multicall3 + 10-min lookback, ZERO factory scans!)
+
+    private func fetchPinnedFull(
         sourceKey: String,
         source: AeroChainSource,
         account: String,
+        pinned: [PinnedAeroPosition],
         piggybackPricePool: OnChainPricePoolConfig?,
         minBlock: UInt64,
         expectedChain: UInt64?,
-        forceDiscovery: Bool
+        autoPinned: [PinnedAeroPosition]?
     ) async throws -> SourceFetchResult {
         let startTime = Date()
         let positionManager = try ABICodec.normalizeAddress(source.positionManagerAddress)
         let mc3 = source.multicall3Address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? MonitorItemConfig.canonicalMulticall3
             : source.multicall3Address
-
-        let selectedSet = Set(
-            source.selectedTokenIDs
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-        )
-        let isFilteringSubset = !selectedSet.isEmpty
-
-        // 1. Discover ALL (pool, gauge) pairs across the full factory (no 600 cap, lazy metadata!)
-        var discoveryPool = source.rpcPool
-        discoveryPool.requireMonotonicBlock = false
-        discoveryPool.requestTimeoutSeconds = max(18, discoveryPool.requestTimeoutSeconds)
-
-        let pairs = try await resolvePoolGaugePairs(
-            poolConfig: discoveryPool,
-            multicall3Address: mc3,
-            clFactoryAddress: source.clFactoryAddress,
-            specificGaugeAddress: source.specificGaugeAddress,
-            forceDiscovery: forceDiscovery
-        )
-
-        // 2. Race configured RPC pool on probe + optional piggybacked price pool + block head
-        var probePool = source.rpcPool
-        probePool.requestTimeoutSeconds = max(18, probePool.requestTimeoutSeconds)
-
         let addrWord = try ABICodec.encodeAddressWord(account)
-        var probeCalls: [Multicall3Call] = []
-        probeCalls.reserveCapacity(pairs.count * 3 + 1)
-        for p in pairs {
-            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selStakedLength, words: [addrWord])))
-            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddress, words: [addrWord])))
-            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
+
+        let uniquePools = Array(Set(pinned.map { $0.poolAddress.lowercased() })).sorted()
+        let uniqueGauges = Array(Set(pinned.map { $0.gaugeAddress.lowercased() })).sorted()
+
+        var calls: [Multicall3Call] = []
+        // A) pool.slot0() for each unique pinned pool
+        for poolAddr in uniquePools {
+            calls.append(Multicall3Call(target: poolAddr, callData: ABICodec.encodeCall(selector: ABICodec.selSlot0)))
         }
+        // B) positions(tokenID) + earned(account, [tokenID]) + earned(account, tokenID) for each pinned NFT
+        let posStartIdx = calls.count
+        for p in pinned {
+            let tidWord = try ABICodec.encodeDecimalUInt256Word(p.tokenID)
+            calls.append(Multicall3Call(target: positionManager, callData: ABICodec.encodeCall(selector: ABICodec.selPositions, words: [tidWord])))
+            if p.usesArrayEarned {
+                let data = try ABICodec.encodeEarnedSingleTokenArray(account: account, tokenID: p.tokenID)
+                calls.append(Multicall3Call(target: p.gaugeAddress, callData: data))
+            } else {
+                calls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddressTokenId, words: [addrWord, tidWord])))
+            }
+        }
+        // C) deferredEmissions(account) per unique gauge
+        let deferredStartIdx = calls.count
+        for gAddr in uniqueGauges {
+            calls.append(Multicall3Call(target: gAddr, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
+        }
+        // D) Optional piggybacked same-chain price call
         let priceCallIndex: Int?
         if let pPool = piggybackPricePool, let pCall = ABICodec.pricePoolCall(for: pPool) {
-            priceCallIndex = probeCalls.count
-            probeCalls.append(pCall)
+            priceCallIndex = calls.count
+            calls.append(pCall)
         } else {
             priceCallIndex = nil
         }
 
-        let probeOutcome = try await RPCPoolClient.shared.executeMulticallWithHead(
-            pool: probePool,
+        let outcome = try await RPCPoolClient.shared.executeMulticallWithHead(
+            pool: source.rpcPool,
             multicall3Address: mc3,
-            calls: probeCalls,
+            calls: calls,
             blockTag: "latest",
             minBlockNumber: minBlock,
             expectedChainID: expectedChain
         )
-        let head = probeOutcome.head
-        let probeResults = probeOutcome.results
-        let winnerClient = probeOutcome.winnerClient
-        let inlinePriceUSD = priceCallIndex.flatMap { i in
-            piggybackPricePool.flatMap { ABICodec.decodePricePoolUSD(hexResult: probeResults[i], pool: $0) }
-        }
+        let head = outcome.head
+        let res = outcome.results
+        let winnerClient = outcome.winnerClient
 
-        struct RawActiveHit {
-            let pair: PoolGaugePair
-            let stakedLen: Int
-            let earnedDirect: Double?
-            let deferred: Double
-        }
-
-        var rawActiveHits: [RawActiveHit] = []
-        for (i, p) in pairs.enumerated() {
-            let slen = probeResults[i * 3]
-                .flatMap { try? ABICodec.words(from: $0).first }
-                .map { Int(ABICodec.decodeUInt64(word: $0)) } ?? 0
-            let earn = probeResults[i * 3 + 1]
-                .flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) }
-            let defe = probeResults[i * 3 + 2]
-                .flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
-
-            if slen > 0 || (!isFilteringSubset && ((earn ?? 0) > 0 || defe > 0)) {
-                rawActiveHits.append(RawActiveHit(pair: p, stakedLen: slen, earnedDirect: earn, deferred: defe))
-            }
-        }
-
-        struct ActiveGaugeHit {
-            let gauge: DiscoveredGauge
-            let stakedLen: Int
-            let earnedDirect: Double?
-            let deferred: Double
-        }
-
-        // Lazy metadata fetch: ONLY fetch token0/token1/symbol/decimals/tickSpacing for the user's active gauges!
-        let resolvedMeta = try await resolveMetadataForPairs(
-            preferredClient: winnerClient,
-            poolConfig: probePool,
-            multicall3Address: mc3,
-            pairs: rawActiveHits.map(\.pair)
-        )
-        let metaByPool = Dictionary(uniqueKeysWithValues: resolvedMeta.map { ($0.poolAddress.lowercased(), $0) })
-        let activeHits: [ActiveGaugeHit] = rawActiveHits.compactMap { raw in
-            guard let g = metaByPool[raw.pair.poolAddress.lowercased()] else { return nil }
-            return ActiveGaugeHit(gauge: g, stakedLen: raw.stakedLen, earnedDirect: raw.earnedDirect, deferred: raw.deferred)
-        }
-
-        // 3. Fetch stakedValues(account) + pool.slot0()
-        var detailCalls: [Multicall3Call] = []
-        for hit in activeHits {
-            detailCalls.append(Multicall3Call(target: hit.gauge.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selStakedValues, words: [addrWord])))
-            detailCalls.append(Multicall3Call(target: hit.gauge.poolAddress, callData: ABICodec.encodeCall(selector: ABICodec.selSlot0)))
-        }
-        let detailRes = try await RPCPoolClient.shared.executeMulticallWithFallback(
-            preferredClient: winnerClient,
-            pool: source.rpcPool,
-            multicall3Address: mc3,
-            calls: detailCalls
-        )
-
-        struct GaugeDetail {
-            let hit: ActiveGaugeHit
-            let allStakedTokenIDs: [String]
-            let trackedTokenIDs: [String]
-            let sqrtPriceX96: Double
-            let currentTick: Int
-        }
-
-        var gaugeDetails: [GaugeDetail] = []
-        var allPositionsToQuery: [(gaugeIndex: Int, tokenID: String)] = []
-
-        for (i, hit) in activeHits.enumerated() {
-            let stakedHex = detailRes[i * 2]
-            let slot0Hex = detailRes[i * 2 + 1]
-            let allTids = (stakedHex.flatMap { try? ABICodec.decodeUInt256Array(hexResult: $0) }) ?? []
-            let trackedTids = isFilteringSubset ? allTids.filter { selectedSet.contains($0) } : allTids
-
-            // If filtering a subset and this gauge has none of the selected tokenIDs, skip it entirely
-            if isFilteringSubset && trackedTids.isEmpty {
-                continue
-            }
-
+        var poolSlot0: [String: (sqrtP: Double, tick: Int)] = [:]
+        for (i, poolAddr) in uniquePools.enumerated() {
             var sqrtP = 0.0
             var tick = 0
-            if let s0 = slot0Hex, let w = try? ABICodec.words(from: s0), w.count >= 2 {
+            if let s0 = res[i], let w = try? ABICodec.words(from: s0), w.count >= 2 {
                 sqrtP = ABICodec.decodeUInt256ToDouble(word: w[0]) / pow(2.0, 96.0)
                 tick = ABICodec.decodeInt(word: w[1])
             }
-            let gIdx = gaugeDetails.count
-            gaugeDetails.append(GaugeDetail(
-                hit: hit,
-                allStakedTokenIDs: allTids,
-                trackedTokenIDs: trackedTids,
-                sqrtPriceX96: sqrtP,
-                currentTick: tick
-            ))
-            for tid in trackedTids {
-                allPositionsToQuery.append((gIdx, tid))
-            }
+            poolSlot0[poolAddr] = (sqrtP, tick)
         }
 
-        // 4. Fetch positions(tokenId) + per-tokenId earned (both Ethereum array & Base single signatures)
-        var posCalls: [Multicall3Call] = []
-        for item in allPositionsToQuery {
-            let gd = gaugeDetails[item.gaugeIndex]
-            let tidWord = try ABICodec.encodeDecimalUInt256Word(item.tokenID)
-            posCalls.append(Multicall3Call(target: positionManager, callData: ABICodec.encodeCall(selector: ABICodec.selPositions, words: [tidWord])))
-            let earnedArrData = try ABICodec.encodeEarnedSingleTokenArray(account: account, tokenID: item.tokenID)
-            posCalls.append(Multicall3Call(target: gd.hit.gauge.gaugeAddress, callData: earnedArrData))
-            posCalls.append(Multicall3Call(target: gd.hit.gauge.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddressTokenId, words: [addrWord, tidWord])))
+        var gaugeDeferred: [String: Double] = [:]
+        var totalDeferred = 0.0
+        for (i, gAddr) in uniqueGauges.enumerated() {
+            let defe = res[deferredStartIdx + i].flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
+            gaugeDeferred[gAddr] = defe
+            totalDeferred += defe
         }
-        let posRes = try await RPCPoolClient.shared.executeMulticallWithFallback(
-            preferredClient: winnerClient,
-            pool: source.rpcPool,
-            multicall3Address: mc3,
-            calls: posCalls
-        )
 
-        // Track which per-token earned ABI each gauge supports so lightweight & lookback calls use the exact right selector
-        var gaugeSupportsArrayEarned: [Int: Bool] = [:]
-        var gaugeSupportsSingleEarned: [Int: Bool] = [:]
+        let inlinePriceUSD = priceCallIndex.flatMap { i in
+            piggybackPricePool.flatMap { ABICodec.decodePricePoolUSD(hexResult: res[i], pool: $0) }
+        }
 
-        // 5. Assemble positions & totals
         var positions: [AeroPositionDetail] = []
         var totalEarned = 0.0
-        var totalDeferred = 0.0
         var totalLiquidityUSD = 0.0
         var hasLiquidityUSD = false
         var anyOutOfRange = false
-        var perGaugeSummedRewards = [Int: Double]()
 
-        for (pIdx, item) in allPositionsToQuery.enumerated() {
-            let gd = gaugeDetails[item.gaugeIndex]
-            let g = gd.hit.gauge
-            let posHex = posRes[pIdx * 3]
-            let earnArrHex = posRes[pIdx * 3 + 1]
-            let earnSingleHex = posRes[pIdx * 3 + 2]
+        for (i, p) in pinned.enumerated() {
+            let posHex = res[posStartIdx + i * 2]
+            let earnHex = res[posStartIdx + i * 2 + 1]
+            let slot = poolSlot0[p.poolAddress.lowercased()] ?? (0, 0)
 
             let geom = Self.computePositionGeometry(
                 posHex: posHex,
-                sqrtP: gd.sqrtPriceX96,
-                currentTick: gd.currentTick,
-                gauge: g
+                sqrtP: slot.sqrtP,
+                currentTick: slot.tick,
+                symbol0: p.token0Symbol,
+                symbol1: p.token1Symbol,
+                decimals0: p.decimals0,
+                decimals1: p.decimals1
             )
             if geom.hasLiquidity && !geom.inRange {
                 anyOutOfRange = true
@@ -995,34 +965,22 @@ actor AeroRewardsProvider: MonitorProvider {
                 hasLiquidityUSD = true
             }
 
-            let posEarned: Double
-            if let hex = earnArrHex, let v = try? ABICodec.decodeUInt256Scaled(hexResult: hex, decimals: 18) {
-                posEarned = v
-                gaugeSupportsArrayEarned[item.gaugeIndex] = true
-            } else if let hex = earnSingleHex, let v = try? ABICodec.decodeUInt256Scaled(hexResult: hex, decimals: 18) {
-                posEarned = v
-                gaugeSupportsSingleEarned[item.gaugeIndex] = true
-            } else if gd.allStakedTokenIDs.count == 1, let direct = gd.hit.earnedDirect {
-                posEarned = direct
-            } else {
-                posEarned = 0
-            }
+            let posEarned = earnHex.flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
+            totalEarned += posEarned
 
-            perGaugeSummedRewards[item.gaugeIndex, default: 0] += posEarned
-
-            let allTokensInGaugeSelected = !isFilteringSubset || gd.trackedTokenIDs.count == gd.allStakedTokenIDs.count
+            let sameGaugeCount = pinned.filter { $0.gaugeAddress.caseInsensitiveCompare(p.gaugeAddress) == .orderedSame }.count
             positions.append(AeroPositionDetail(
                 chainID: head.chainID,
                 chainLabel: source.displayBadge,
-                tokenID: item.tokenID,
-                poolAddress: g.poolAddress,
-                gaugeAddress: g.gaugeAddress,
-                token0Symbol: g.symbol0,
-                token1Symbol: g.symbol1,
-                tickSpacing: g.tickSpacing,
+                tokenID: p.tokenID,
+                poolAddress: p.poolAddress,
+                gaugeAddress: p.gaugeAddress,
+                token0Symbol: p.token0Symbol,
+                token1Symbol: p.token1Symbol,
+                tickSpacing: p.tickSpacing,
                 tickLower: geom.tickLower,
                 tickUpper: geom.tickUpper,
-                currentTick: gd.currentTick,
+                currentTick: slot.tick,
                 inRange: geom.inRange,
                 amount0: geom.amount0,
                 amount1: geom.amount1,
@@ -1032,65 +990,24 @@ actor AeroRewardsProvider: MonitorProvider {
                 rangeMinPrice: geom.rangeMinPrice,
                 rangeMaxPrice: geom.rangeMaxPrice,
                 earnedReward: posEarned,
-                deferredReward: (gd.trackedTokenIDs.count == 1 && allTokensInGaugeSelected) ? gd.hit.deferred : 0
+                deferredReward: sameGaugeCount == 1 ? (gaugeDeferred[p.gaugeAddress.lowercased()] ?? 0) : 0
             ))
         }
 
-        // Build FastGaugeTargets & exact totals
-        var fastTargets: [FastGaugeTarget] = []
-        for (idx, gd) in gaugeDetails.enumerated() {
-            let allTokensInGaugeSelected = !isFilteringSubset || gd.trackedTokenIDs.count == gd.allStakedTokenIDs.count
-            if allTokensInGaugeSelected, let direct = gd.hit.earnedDirect {
-                totalEarned += direct
-                fastTargets.append(FastGaugeTarget(
-                    gaugeAddress: gd.hit.gauge.gaugeAddress,
-                    strategy: .directAddress,
-                    includeDeferred: true
-                ))
-            } else {
-                totalEarned += perGaugeSummedRewards[idx] ?? 0
-                let strat: FastEarnedStrategy
-                if gaugeSupportsArrayEarned[idx] == true {
-                    strat = .perTokenArray(gd.trackedTokenIDs)
-                } else if gaugeSupportsSingleEarned[idx] == true {
-                    strat = .perTokenSingle(gd.trackedTokenIDs)
-                } else {
-                    strat = .perTokenSingle(gd.trackedTokenIDs)
-                }
-                fastTargets.append(FastGaugeTarget(
-                    gaugeAddress: gd.hit.gauge.gaugeAddress,
-                    strategy: strat,
-                    includeDeferred: allTokensInGaugeSelected
-                ))
-            }
-            if allTokensInGaugeSelected {
-                totalDeferred += gd.hit.deferred
-            }
-        }
-        activeGaugeCache[sourceKey] = fastTargets
-
-        // 6. 10-min on-chain lookback (respects exact subset selection!)
+        // 10-min on-chain lookback directly on the pinned tokenIDs (only 1 call per pinned position!)
         let lookbackBlocks: UInt64 = (head.chainID == 8453) ? 300 : 50
         var dailyAeroRate: Double? = nil
-
-        if !fastTargets.isEmpty && head.blockNumber > lookbackBlocks {
+        if head.blockNumber > lookbackBlocks {
             let pastTag = "0x" + String(head.blockNumber - lookbackBlocks, radix: 16)
             var histCalls: [Multicall3Call] = []
-            for t in fastTargets {
-                switch t.strategy {
-                case .directAddress:
-                    histCalls.append(Multicall3Call(target: t.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddress, words: [addrWord])))
-                case .perTokenArray(let tids):
-                    for tid in tids {
-                        if let data = try? ABICodec.encodeEarnedSingleTokenArray(account: account, tokenID: tid) {
-                            histCalls.append(Multicall3Call(target: t.gaugeAddress, callData: data))
-                        }
+            for p in pinned {
+                if p.usesArrayEarned {
+                    if let data = try? ABICodec.encodeEarnedSingleTokenArray(account: account, tokenID: p.tokenID) {
+                        histCalls.append(Multicall3Call(target: p.gaugeAddress, callData: data))
                     }
-                case .perTokenSingle(let tids):
-                    for tid in tids {
-                        if let tidWord = try? ABICodec.encodeDecimalUInt256Word(tid) {
-                            histCalls.append(Multicall3Call(target: t.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddressTokenId, words: [addrWord, tidWord])))
-                        }
+                } else {
+                    if let tidWord = try? ABICodec.encodeDecimalUInt256Word(p.tokenID) {
+                        histCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddressTokenId, words: [addrWord, tidWord])))
                     }
                 }
             }
@@ -1126,8 +1043,8 @@ actor AeroRewardsProvider: MonitorProvider {
             blockNumber: head.blockNumber,
             blockTimestamp: head.blockTimestamp,
             usedMulticall3: head.usedMulticall3,
-            usedRPCURL: probeOutcome.winner.url,
-            usedRPCLabel: probeOutcome.winner.displayLabel,
+            usedRPCURL: outcome.winner.url,
+            usedRPCLabel: outcome.winner.displayLabel,
             latencyMs: latencyMs
         )
 
@@ -1135,7 +1052,7 @@ actor AeroRewardsProvider: MonitorProvider {
             sourceKey: sourceKey,
             source: source,
             chainHead: chainHead,
-            usedRPCURL: probeOutcome.winner.url,
+            usedRPCURL: outcome.winner.url,
             earned: totalEarned,
             deferred: totalDeferred,
             liquidityUSD: totalLiquidityUSD,
@@ -1143,9 +1060,10 @@ actor AeroRewardsProvider: MonitorProvider {
             anyOutOfRange: anyOutOfRange,
             positions: positions,
             dailyAeroRate: dailyAeroRate,
-            scannedGaugeCount: pairs.count,
             inlinePriceUSD: inlinePriceUSD,
-            latencyMs: latencyMs
+            latencyMs: latencyMs,
+            autoPinnedPositions: autoPinned,
+            guidanceNote: nil
         )
     }
 
@@ -1169,7 +1087,10 @@ actor AeroRewardsProvider: MonitorProvider {
         posHex: String?,
         sqrtP: Double,
         currentTick: Int,
-        gauge g: DiscoveredGauge
+        symbol0: String,
+        symbol1: String,
+        decimals0: Int,
+        decimals1: Int
     ) -> PositionGeometry {
         var tickLower = 0
         var tickUpper = 0
@@ -1201,16 +1122,16 @@ actor AeroRewardsProvider: MonitorProvider {
             raw1 = liquidity * (sqrtP - sqrtA)
         }
 
-        let amt0 = raw0 / pow(10.0, Double(g.decimals0))
-        let amt1 = raw1 / pow(10.0, Double(g.decimals1))
+        let amt0 = raw0 / pow(10.0, Double(decimals0))
+        let amt1 = raw1 / pow(10.0, Double(decimals1))
 
-        let scale = pow(10.0, Double(g.decimals0 - g.decimals1))
+        let scale = pow(10.0, Double(decimals0 - decimals1))
         let p1Per0 = (sqrtP * sqrtP) * scale
         let pLower1Per0 = pow(1.0001, Double(tickLower)) * scale
         let pUpper1Per0 = pow(1.0001, Double(tickUpper)) * scale
 
-        let t0IsStable = stableSymbols.contains(g.symbol0.uppercased())
-        let t1IsStable = stableSymbols.contains(g.symbol1.uppercased())
+        let t0IsStable = stableSymbols.contains(symbol0.uppercased())
+        let t1IsStable = stableSymbols.contains(symbol1.uppercased())
 
         let priceUnitLabel: String
         let currentPrice: Double
@@ -1219,7 +1140,7 @@ actor AeroRewardsProvider: MonitorProvider {
         var liqUSD: Double? = nil
 
         if t0IsStable && !t1IsStable && p1Per0 > 0 {
-            priceUnitLabel = "\(g.symbol0)/\(g.symbol1)"
+            priceUnitLabel = "\(symbol0)/\(symbol1)"
             currentPrice = 1.0 / p1Per0
             let a = 1.0 / pUpper1Per0
             let b = 1.0 / pLower1Per0
@@ -1227,13 +1148,13 @@ actor AeroRewardsProvider: MonitorProvider {
             rangeMax = max(a, b)
             liqUSD = amt0 + amt1 * currentPrice
         } else if t1IsStable && !t0IsStable {
-            priceUnitLabel = "\(g.symbol1)/\(g.symbol0)"
+            priceUnitLabel = "\(symbol1)/\(symbol0)"
             currentPrice = p1Per0
             rangeMin = min(pLower1Per0, pUpper1Per0)
             rangeMax = max(pLower1Per0, pUpper1Per0)
             liqUSD = amt0 * currentPrice + amt1
         } else {
-            priceUnitLabel = "\(g.symbol1)/\(g.symbol0)"
+            priceUnitLabel = "\(symbol1)/\(symbol0)"
             currentPrice = p1Per0
             rangeMin = min(pLower1Per0, pUpper1Per0)
             rangeMax = max(pLower1Per0, pUpper1Per0)
@@ -1254,7 +1175,7 @@ actor AeroRewardsProvider: MonitorProvider {
         )
     }
 
-    // MARK: - Discovery via Multi-RPC Multicall3 (Full-Factory + Lazy Metadata)
+    // MARK: - Discovery via Multi-RPC Multicall3 (Config-Time Full-Factory + Lazy Metadata)
 
     private func resolvePoolGaugePairs(
         poolConfig: RPCPoolConfig,
@@ -1293,7 +1214,6 @@ actor AeroRewardsProvider: MonitorProvider {
         let totalPools = Int(ABICodec.decodeUInt64(word: try ABICodec.words(from: lenHex)[0]))
         guard totalPools > 0 else { return [] }
 
-        // Scan ALL pools in the factory (up to 10,000) via parallel chunked Multicall3 — never truncate at 600!
         let cap = min(totalPools, 10_000)
         let poolCalls = (0..<cap).map { idx in
             Multicall3Call(target: factoryAddr, callData: ABICodec.encodeCall(selector: ABICodec.selAllPools, words: [ABICodec.encodeUInt64Word(UInt64(idx))]))

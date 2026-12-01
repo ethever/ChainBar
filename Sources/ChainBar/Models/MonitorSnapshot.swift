@@ -35,12 +35,59 @@ struct DiscoveredStakedPosition: Identifiable, Equatable, Sendable {
     let gaugeAddress: String
     let token0Symbol: String
     let token1Symbol: String
+    let decimals0: Int
+    let decimals1: Int
     let tickSpacing: Int
     let inRange: Bool
     let liquidityUSD: Double?
     let earnedReward: Double
+    let usesArrayEarned: Bool
 
     var id: String { "\(gaugeAddress.lowercased())-\(tokenID)" }
+
+    init(
+        tokenID: String,
+        chainLabel: String,
+        poolAddress: String,
+        gaugeAddress: String,
+        token0Symbol: String,
+        token1Symbol: String,
+        decimals0: Int = 18,
+        decimals1: Int = 18,
+        tickSpacing: Int,
+        inRange: Bool,
+        liquidityUSD: Double?,
+        earnedReward: Double,
+        usesArrayEarned: Bool = true
+    ) {
+        self.tokenID = tokenID
+        self.chainLabel = chainLabel
+        self.poolAddress = poolAddress
+        self.gaugeAddress = gaugeAddress
+        self.token0Symbol = token0Symbol
+        self.token1Symbol = token1Symbol
+        self.decimals0 = decimals0
+        self.decimals1 = decimals1
+        self.tickSpacing = tickSpacing
+        self.inRange = inRange
+        self.liquidityUSD = liquidityUSD
+        self.earnedReward = earnedReward
+        self.usesArrayEarned = usesArrayEarned
+    }
+
+    func toPinnedPosition() -> PinnedAeroPosition {
+        PinnedAeroPosition(
+            tokenID: tokenID,
+            poolAddress: poolAddress,
+            gaugeAddress: gaugeAddress,
+            token0Symbol: token0Symbol,
+            token1Symbol: token1Symbol,
+            decimals0: decimals0,
+            decimals1: decimals1,
+            tickSpacing: tickSpacing,
+            usesArrayEarned: usesArrayEarned
+        )
+    }
 }
 
 struct AeroPositionDetail: Identifiable, Equatable, Sendable {
@@ -157,6 +204,8 @@ struct MonitorSnapshot: Equatable, Sendable {
     let metrics: [KeyMetric]
     let aeroPositions: [AeroPositionDetail]
     let chainHeads: [ChainSourceHead]
+    /// 仅当旧版配置首次运行时触发了一次性自动发现，用于回写持久化到 config.json，之后运行期不再扫厂
+    let autoPinnedBySourceID: [UUID: [PinnedAeroPosition]]
     let note: String?
 
     init(
@@ -184,6 +233,7 @@ struct MonitorSnapshot: Equatable, Sendable {
         metrics: [KeyMetric],
         aeroPositions: [AeroPositionDetail],
         chainHeads: [ChainSourceHead] = [],
+        autoPinnedBySourceID: [UUID: [PinnedAeroPosition]] = [:],
         note: String?
     ) {
         self.monitorID = monitorID
@@ -210,6 +260,7 @@ struct MonitorSnapshot: Equatable, Sendable {
         self.metrics = metrics
         self.aeroPositions = aeroPositions
         self.chainHeads = chainHeads
+        self.autoPinnedBySourceID = autoPinnedBySourceID
         self.note = note
     }
 

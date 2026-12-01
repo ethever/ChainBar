@@ -8,11 +8,14 @@
 | :---: | :---: |
 | <img src="docs/screenshots/popover.png" width="320" alt="状态栏与弹窗" /> | <img src="docs/screenshots/dashboard.png" width="520" alt="主界面总览" /> |
 
-| 多 RPC 节点池与竞速策略 | 状态栏与弹窗外观自由混搭 |
+| ① 仓位与链统一卡片（含数据流向图与节点测速） | ③ 状态栏与弹窗外观（上大下小 + 小猫图标） |
 | :---: | :---: |
-| <img src="docs/screenshots/rpc-pool.png" width="440" alt="多 RPC 节点池与竞速策略" /> | <img src="docs/screenshots/appearance.png" width="440" alt="状态栏与弹窗外观" /> |
+| <img src="docs/screenshots/rpc-pool.png" width="440" alt="仓位与链配置" /> | <img src="docs/screenshots/appearance.png" width="440" alt="状态栏与弹窗外观" /> |
 
 ## 核心特性
+
+- **配置期扫描 + 运行期零全厂扫描**：点击「扫描链上仓位」仅在配置页执行一次全厂扫描并将勾选的 `(tokenID, pool, gauge)` 持久化锁定到 `config.json`；运行期（启动、轮询、开弹窗、点刷新）直连已锁定仓位发起单次极简 Multicall3，彻底告别重复扫描数百个池子。
+- **可视化数据流向图 + 4 分组清晰配置页**：配置页拆分为 **① 仓位与链 → ② 价格来源 → ③ 状态栏外观 | ④ 通用与策略** 四个独立标签页，顶部置顶实时预览条 + 交互式数据流向图，统一以「链卡片」管理 Ethereum Aero / Base Aero / Base Aerodrome 旧版，底层合约地址与 RPC 节点折叠收纳、一目了然。
 
 - **100% Multicall3 原子聚合查询**：单次 `eth_call` (`0xcA11bde05977b3631167028862bE2a173976CA11`) 同步获取 `blockNumber`、`blockTimestamp`、`chainId`、Aero 质押奖励与链上稳定币池价格（若节点所在链未部署 Multicall3 自动优雅回退）。
 - **多链 / 多仓位聚合与精准筛选**：支持在同一监控项中并发聚合 **Ethereum Aero + Base Aerodrome** 等多条链（或不同钱包）的已质押 NFT 仓位，各链独立维护 RPC 节点池与区块水位；内置「扫描已质押仓位」一键扫描 Gauge 内质押 NFT，支持自由勾选单个或多个仓位汇总。
@@ -41,7 +44,7 @@ brew uninstall --cask chainbar
 ## 本地源码构建与截图生成
 
 ```bash
-./build-app.sh --version 0.1.6 --zip       # 编译、生成图标并打包 Release zip + SHA256
+./build-app.sh --version 0.2.0 --zip       # 编译、生成图标并打包 Release zip + SHA256
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --self-test
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --test-base-price
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --once
@@ -50,7 +53,7 @@ brew uninstall --cask chainbar
 
 ### 自动发版（GitHub Actions）
 
-推送 `v*` 标签（如 `git tag v0.1.6 && git push origin v0.1.6`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动编译、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
+推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动编译、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
 
 ## License
 
