@@ -21,6 +21,11 @@ struct ChainBarMain {
             return
         }
 
+        if args.contains("--scan-base") {
+            runScanBaseCLI()
+            return
+        }
+
         if let idx = args.firstIndex(of: "--render-screenshots") {
             let outDir = (idx + 1 < args.count) ? args[idx + 1] : "docs/screenshots"
             MainActor.assumeIsolated {
@@ -113,6 +118,13 @@ struct ChainBarMain {
         let legacyAeroJSON = #"{"networkPreset":"ethereum","clFactoryAddress":"0xF4Fd2E6c5B60c5b365cd1B96DD6245E6D60414c2","positionManagerAddress":"0x4857DB576eE0e45F10525eC59527BfD10beeC60b","rewardSymbol":"AERO","specificGaugeAddress":"","pricePool":{"poolType":"uniswap_v4","label":"V4","poolOrStateViewAddress":"0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227","v4PoolID":"0x09289be6aecf0391b22d9b1af27db7b29996cb27f7a296c0d01b2fdb148b58a0","quoteSymbol":"USDC","baseIsToken0":true,"baseDecimals":18,"quoteDecimals":6}}"#.data(using: .utf8)!
         let decodedAero = try! JSONDecoder().decode(AeroTemplateOptions.self, from: legacyAeroJSON)
         assert(decodedAero.primarySelectedTokenIDs.isEmpty && decodedAero.extraSources.isEmpty, "Legacy AeroTemplateOptions decode failed")
+
+        // Verify Base Aero unified contracts & automatic v0.1.5 -> v0.1.6 Base migration
+        assert(AeroNetworkPreset.baseMainnet.defaultCLFactory == AeroNetworkPreset.baseAeroCLFactory, "Base Aero CLFactory mismatch")
+        assert(AeroNetworkPreset.baseMainnet.defaultPositionManager == AeroNetworkPreset.baseAeroPositionManager, "Base Aero PM mismatch")
+        let v015BaseSourceJSON = #"{"networkPreset":"base","clFactoryAddress":"0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A","positionManagerAddress":"0x827922686190790b37229fd06084350E74485b72"}"#.data(using: .utf8)!
+        let migratedBaseSrc = try! JSONDecoder().decode(AeroChainSource.self, from: v015BaseSourceJSON)
+        assert(migratedBaseSrc.clFactoryAddress == AeroNetworkPreset.baseAeroCLFactory && migratedBaseSrc.positionManagerAddress == AeroNetworkPreset.baseAeroPositionManager, "v0.1.5 Base source migration failed")
 
         // Verify StatusBarDisplayOptions mix-and-match combinations + cat icons (Issue #4) + top-large stacked layout (Issue #8)
         assert(StatusBarIconStyle.catFill.sfSymbol(for: .aeroRewards) == "cat.fill", "cat.fill icon style mismatch")
@@ -310,6 +322,33 @@ struct ChainBarMain {
                         exit(1)
                     }
                     print(String(format: "OK: %-38s => $%.6f USDC", (item.0 as NSString).utf8String!, price))
+                }
+                fflush(stdout)
+                exit(0)
+            } catch {
+                fputs("ERROR: \(error.localizedDescription)\n", stderr)
+                fflush(stderr)
+                exit(1)
+            }
+        }
+        sem.wait()
+    }
+
+    private static func runScanBaseCLI() {
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            let cfg = ConfigStore.load()
+            let addr = cfg.activeMonitor.accountAddress
+            let src = AeroChainSource.presetBaseAerodrome(accountAddress: addr)
+            let t0 = Date()
+            do {
+                let (found, gaugeCount) = try await MonitorProviderRegistry.aeroProvider.discoverStakedPositions(for: src)
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                print("=== Base Aero Staked Scan (\(ms)ms · scanned \(gaugeCount) gauges) ===")
+                print("Found: \(found.count) staked positions")
+                for p in found {
+                    let liq = p.liquidityUSD.map { NumberFormatterUtil.formatUSD($0) } ?? "N/A"
+                    print("  [\(p.chainLabel)] #\(p.tokenID) \(p.token0Symbol)/\(p.token1Symbol) tickSpacing=\(p.tickSpacing) inRange=\(p.inRange) liq=\(liq) earned=\(NumberFormatterUtil.formatToken(p.earnedReward))")
                 }
                 fflush(stdout)
                 exit(0)

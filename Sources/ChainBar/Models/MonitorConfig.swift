@@ -168,13 +168,14 @@ struct RPCPoolConfig: Codable, Equatable, Sendable {
     static func defaultBase() -> RPCPoolConfig {
         RPCPoolConfig(
             endpoints: [
+                RPCEndpoint(label: "Base PublicNode", url: "https://base-rpc.publicnode.com", enabled: true),
                 RPCEndpoint(label: "Base 官方", url: "https://mainnet.base.org", enabled: true),
-                RPCEndpoint(label: "Base PublicNode", url: "https://base-rpc.publicnode.com", enabled: true)
+                RPCEndpoint(label: "Base DRPC", url: "https://base.drpc.org", enabled: true)
             ],
             routingMode: .fastestKOfN,
             sampleCount: 2,
             requireMonotonicBlock: true,
-            requestTimeoutSeconds: 8
+            requestTimeoutSeconds: 12
         )
     }
 }
@@ -182,14 +183,21 @@ struct RPCPoolConfig: Codable, Equatable, Sendable {
 enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case ethereumMainnet = "ethereum"
     case baseMainnet = "base"
+    case baseAerodromeLegacy = "base_aerodrome_legacy"
     case custom = "custom"
+
+    static let baseAeroCLFactory = "0x9cb220581b91b0c83223012fe69688b92ad07a76"
+    static let baseAeroPositionManager = "0x4857DB576eE0e45F10525eC59527BfD10beeC60b"
+    static let baseLegacyCLFactory = "0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A"
+    static let baseLegacyPositionManager = "0x827922686190790b37229fd06084350E74485b72"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
         case .ethereumMainnet: return "Ethereum Mainnet (Aero)"
-        case .baseMainnet: return "Base Mainnet (Aerodrome)"
+        case .baseMainnet: return "Base Mainnet (Aero)"
+        case .baseAerodromeLegacy: return "Base Mainnet (Aerodrome 旧版)"
         case .custom: return "自定义合约"
         }
     }
@@ -197,7 +205,7 @@ enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     var defaultRPCURL: String {
         switch self {
         case .ethereumMainnet: return "https://ethereum-rpc.publicnode.com"
-        case .baseMainnet: return "https://mainnet.base.org"
+        case .baseMainnet, .baseAerodromeLegacy: return "https://base-rpc.publicnode.com"
         case .custom: return "http://127.0.0.1:8545"
         }
     }
@@ -205,7 +213,8 @@ enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     var defaultCLFactory: String {
         switch self {
         case .ethereumMainnet: return "0xF4Fd2E6c5B60c5b365cd1B96DD6245E6D60414c2"
-        case .baseMainnet: return "0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A"
+        case .baseMainnet: return Self.baseAeroCLFactory
+        case .baseAerodromeLegacy: return Self.baseLegacyCLFactory
         case .custom: return "0xF4Fd2E6c5B60c5b365cd1B96DD6245E6D60414c2"
         }
     }
@@ -213,7 +222,8 @@ enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     var defaultPositionManager: String {
         switch self {
         case .ethereumMainnet: return "0x4857DB576eE0e45F10525eC59527BfD10beeC60b"
-        case .baseMainnet: return "0x827922686190790b37229fd06084350E74485b72"
+        case .baseMainnet: return Self.baseAeroPositionManager
+        case .baseAerodromeLegacy: return Self.baseLegacyPositionManager
         case .custom: return "0x4857DB576eE0e45F10525eC59527BfD10beeC60b"
         }
     }
@@ -222,6 +232,7 @@ enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ethereumMainnet: return "ETH"
         case .baseMainnet: return "Base"
+        case .baseAerodromeLegacy: return "Base v1"
         case .custom: return "EVM"
         }
     }
@@ -229,7 +240,7 @@ enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     var defaultRPCPool: RPCPoolConfig {
         switch self {
         case .ethereumMainnet, .custom: return .defaultEthereum()
-        case .baseMainnet: return .defaultBase()
+        case .baseMainnet, .baseAerodromeLegacy: return .defaultBase()
         }
     }
 
@@ -237,7 +248,7 @@ enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .ethereumMainnet, .custom:
             return .ethereumUniswapV4xAeroUSDC()
-        case .baseMainnet:
+        case .baseMainnet, .baseAerodromeLegacy:
             return .baseAerodromeSlipstreamQuoterAeroUSDC(crossChain: false)
         }
     }
@@ -1137,8 +1148,17 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
         rpcPool = try c.decodeIfPresent(RPCPoolConfig.self, forKey: .rpcPool) ?? networkPreset.defaultRPCPool
         multicall3Address = try c.decodeIfPresent(String.self, forKey: .multicall3Address) ?? MonitorItemConfig.canonicalMulticall3
         accountAddress = try c.decodeIfPresent(String.self, forKey: .accountAddress) ?? ""
-        clFactoryAddress = try c.decodeIfPresent(String.self, forKey: .clFactoryAddress) ?? networkPreset.defaultCLFactory
-        positionManagerAddress = try c.decodeIfPresent(String.self, forKey: .positionManagerAddress) ?? networkPreset.defaultPositionManager
+        var decodedFactory = try c.decodeIfPresent(String.self, forKey: .clFactoryAddress) ?? networkPreset.defaultCLFactory
+        var decodedPM = try c.decodeIfPresent(String.self, forKey: .positionManagerAddress) ?? networkPreset.defaultPositionManager
+        // Seamless v0.1.5 -> v0.1.6 migration: upgrade Base preset from legacy Aerodrome v1 to unified Base Aero
+        if networkPreset == .baseMainnet,
+           decodedFactory.caseInsensitiveCompare(AeroNetworkPreset.baseLegacyCLFactory) == .orderedSame,
+           decodedPM.caseInsensitiveCompare(AeroNetworkPreset.baseLegacyPositionManager) == .orderedSame {
+            decodedFactory = AeroNetworkPreset.baseAeroCLFactory
+            decodedPM = AeroNetworkPreset.baseAeroPositionManager
+        }
+        clFactoryAddress = decodedFactory
+        positionManagerAddress = decodedPM
         specificGaugeAddress = try c.decodeIfPresent(String.self, forKey: .specificGaugeAddress) ?? ""
         selectedTokenIDs = try c.decodeIfPresent([String].self, forKey: .selectedTokenIDs) ?? []
     }
@@ -1152,6 +1172,18 @@ struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
             accountAddress: accountAddress,
             clFactoryAddress: AeroNetworkPreset.baseMainnet.defaultCLFactory,
             positionManagerAddress: AeroNetworkPreset.baseMainnet.defaultPositionManager
+        )
+    }
+
+    static func presetBaseAerodromeLegacy(accountAddress: String = "") -> AeroChainSource {
+        AeroChainSource(
+            label: "Base v1",
+            networkPreset: .baseAerodromeLegacy,
+            rpcPool: .defaultBase(),
+            multicall3Address: MonitorItemConfig.canonicalMulticall3,
+            accountAddress: accountAddress,
+            clFactoryAddress: AeroNetworkPreset.baseAerodromeLegacy.defaultCLFactory,
+            positionManagerAddress: AeroNetworkPreset.baseAerodromeLegacy.defaultPositionManager
         )
     }
 
@@ -1190,8 +1222,16 @@ struct AeroTemplateOptions: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         networkPreset = try c.decodeIfPresent(AeroNetworkPreset.self, forKey: .networkPreset) ?? .ethereumMainnet
-        clFactoryAddress = try c.decodeIfPresent(String.self, forKey: .clFactoryAddress) ?? networkPreset.defaultCLFactory
-        positionManagerAddress = try c.decodeIfPresent(String.self, forKey: .positionManagerAddress) ?? networkPreset.defaultPositionManager
+        var decodedFactory = try c.decodeIfPresent(String.self, forKey: .clFactoryAddress) ?? networkPreset.defaultCLFactory
+        var decodedPM = try c.decodeIfPresent(String.self, forKey: .positionManagerAddress) ?? networkPreset.defaultPositionManager
+        if networkPreset == .baseMainnet,
+           decodedFactory.caseInsensitiveCompare(AeroNetworkPreset.baseLegacyCLFactory) == .orderedSame,
+           decodedPM.caseInsensitiveCompare(AeroNetworkPreset.baseLegacyPositionManager) == .orderedSame {
+            decodedFactory = AeroNetworkPreset.baseAeroCLFactory
+            decodedPM = AeroNetworkPreset.baseAeroPositionManager
+        }
+        clFactoryAddress = decodedFactory
+        positionManagerAddress = decodedPM
         rewardSymbol = try c.decodeIfPresent(String.self, forKey: .rewardSymbol) ?? "AERO"
         specificGaugeAddress = try c.decodeIfPresent(String.self, forKey: .specificGaugeAddress) ?? ""
         pricePool = try c.decodeIfPresent(OnChainPricePoolConfig.self, forKey: .pricePool) ?? networkPreset.defaultPricePool

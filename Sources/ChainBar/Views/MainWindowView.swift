@@ -49,7 +49,7 @@ final class MainWindowViewModel: ObservableObject {
         draft.aeroOptions.clFactoryAddress = preset.defaultCLFactory
         draft.aeroOptions.positionManagerAddress = preset.defaultPositionManager
         draft.aeroOptions.pricePool = preset.defaultPricePool
-        if preset == .baseMainnet {
+        if preset == .baseMainnet || preset == .baseAerodromeLegacy {
             let onlyDefaultEth = draft.rpcPool.endpoints.allSatisfy {
                 $0.url.contains("ethereum") || $0.url.contains("eth.")
             }
@@ -1333,7 +1333,7 @@ struct MainWindowView: View {
 
             extraChainSourcesSection
 
-            let isPrimaryBase = vm.draft.aeroOptions.networkPreset == .baseMainnet
+            let isPrimaryBase = vm.draft.aeroOptions.networkPreset == .baseMainnet || vm.draft.aeroOptions.networkPreset == .baseAerodromeLegacy
             onChainPricePoolSection(
                 pool: $vm.draft.aeroOptions.pricePool,
                 primaryPresets: [
@@ -1752,18 +1752,25 @@ struct MainWindowView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     vm.addExtraSource(.presetBaseAerodrome())
                 } label: {
-                    Label("添加 Base (Aerodrome)", systemImage: "plus")
+                    Label("Base (Aero)", systemImage: "plus")
+                }
+                .controlSize(.small)
+
+                Button {
+                    vm.addExtraSource(.presetBaseAerodromeLegacy())
+                } label: {
+                    Label("Base (Aerodrome 旧版)", systemImage: "plus")
                 }
                 .controlSize(.small)
 
                 Button {
                     vm.addExtraSource(.presetEthereumAero())
                 } label: {
-                    Label("添加 Ethereum (Aero)", systemImage: "plus")
+                    Label("Ethereum (Aero)", systemImage: "plus")
                 }
                 .controlSize(.small)
 

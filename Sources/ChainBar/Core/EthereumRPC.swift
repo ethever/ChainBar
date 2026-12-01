@@ -8,9 +8,9 @@ enum NetworkTransport {
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 15
-        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 45
+        cfg.httpMaximumConnectionsPerHost = 6
         cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg)
     }()
@@ -74,12 +74,12 @@ struct EthereumRPC: Sendable {
 
     // MARK: - Multicall3 (Single atomic eth_call!)
 
-    /// Executes all calls in a single atomic Multicall3.aggregate3 eth_call (chunked if > chunkSize).
-    /// Also prepends blockNumber, blockTimestamp, and chainId when `includeHead` is true!
+    /// Executes all calls in a single atomic Multicall3.aggregate3 eth_call (chunked in parallel if > chunkSize).
+    /// Also prepends blockNumber, blockTimestamp, and chainId!
     func multicall3WithHead(
         _ calls: [Multicall3Call],
         blockTag: String = "latest",
-        chunkSize: Int = 120
+        chunkSize: Int = 240
     ) async throws -> (head: ChainHeadInfo, results: [String?]) {
         let headCalls: [Multicall3Call] = [
             Multicall3Call(target: multicall3Address, allowFailure: true, callData: ABICodec.encodeCall(selector: ABICodec.selGetBlockNumber)),
@@ -116,7 +116,7 @@ struct EthereumRPC: Sendable {
     func multicall3(
         _ calls: [Multicall3Call],
         blockTag: String = "latest",
-        chunkSize: Int = 120
+        chunkSize: Int = 240
     ) async throws -> [String?] {
         guard !calls.isEmpty else { return [] }
         do {
@@ -132,25 +132,57 @@ struct EthereumRPC: Sendable {
         blockTag: String,
         chunkSize: Int
     ) async throws -> [String?] {
-        var out: [String?] = []
-        out.reserveCapacity(calls.count)
-
+        var chunks: [[Multicall3Call]] = []
         var start = 0
         while start < calls.count {
             let end = min(start + chunkSize, calls.count)
-            let slice = Array(calls[start..<end])
-            let calldata = try ABICodec.encodeAggregate3(slice)
-            let hexRes = try await ethCall(EthCallRequest(to: multicall3Address, data: calldata, blockTag: blockTag))
-            let decoded = try ABICodec.decodeAggregate3(hexResult: hexRes)
-            guard decoded.count == slice.count else {
-                throw RPCError.invalidResponse("Multicall3 returned \(decoded.count) items, expected \(slice.count)")
-            }
-            for item in decoded {
-                out.append(item.success ? item.returnData : nil)
-            }
+            chunks.append(Array(calls[start..<end]))
             start = end
         }
+        guard !chunks.isEmpty else { return [] }
+
+        if chunks.count == 1 {
+            return try await executeSingleMulticall3Chunk(chunks[0], blockTag: blockTag)
+        }
+
+        // Execute chunks concurrently in bounded waves of 4 so large factories (700–4000 pools)
+        // complete in ~1–2s without overwhelming public RPC rate limits.
+        var resultsByChunk = [[String?]](repeating: [], count: chunks.count)
+        let maxConcurrency = 4
+        var waveStart = 0
+        while waveStart < chunks.count {
+            let waveEnd = min(waveStart + maxConcurrency, chunks.count)
+            try await withThrowingTaskGroup(of: (Int, [String?]).self) { group in
+                for idx in waveStart..<waveEnd {
+                    let slice = chunks[idx]
+                    group.addTask {
+                        let res = try await self.executeSingleMulticall3Chunk(slice, blockTag: blockTag)
+                        return (idx, res)
+                    }
+                }
+                for try await (idx, res) in group {
+                    resultsByChunk[idx] = res
+                }
+            }
+            waveStart = waveEnd
+        }
+
+        var out: [String?] = []
+        out.reserveCapacity(calls.count)
+        for chunkRes in resultsByChunk {
+            out.append(contentsOf: chunkRes)
+        }
         return out
+    }
+
+    private func executeSingleMulticall3Chunk(_ slice: [Multicall3Call], blockTag: String) async throws -> [String?] {
+        let calldata = try ABICodec.encodeAggregate3(slice)
+        let hexRes = try await ethCall(EthCallRequest(to: multicall3Address, data: calldata, blockTag: blockTag))
+        let decoded = try ABICodec.decodeAggregate3(hexResult: hexRes)
+        guard decoded.count == slice.count else {
+            throw RPCError.invalidResponse("Multicall3 returned \(decoded.count) items, expected \(slice.count)")
+        }
+        return decoded.map { $0.success ? $0.returnData : nil }
     }
 
     // MARK: - Basic RPC methods & fallback
@@ -277,6 +309,7 @@ struct EthereumRPC: Sendable {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("ChainBar/1.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONSerialization.data(withJSONObject: object)
 
         let (data, resp) = try await NetworkTransport.sharedSession.data(for: req)

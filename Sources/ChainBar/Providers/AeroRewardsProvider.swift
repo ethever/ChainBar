@@ -1,6 +1,11 @@
 import Foundation
 
 actor AeroRewardsProvider: MonitorProvider {
+    private struct PoolGaugePair: Sendable {
+        let poolAddress: String
+        let gaugeAddress: String
+    }
+
     private struct DiscoveredGauge: Sendable {
         let poolAddress: String
         let gaugeAddress: String
@@ -13,9 +18,9 @@ actor AeroRewardsProvider: MonitorProvider {
         let tickSpacing: Int
     }
 
-    private struct DiscoveryCacheEntry: Sendable {
+    private struct PairCacheEntry: Sendable {
         let fetchedAt: Date
-        let gauges: [DiscoveredGauge]
+        let pairs: [PoolGaugePair]
     }
 
     private enum FastEarnedStrategy: Sendable {
@@ -56,7 +61,8 @@ actor AeroRewardsProvider: MonitorProvider {
         case failed(AeroChainSource, Error)
     }
 
-    private var discoveryCache: [String: DiscoveryCacheEntry] = [:]
+    private var pairDiscoveryCache: [String: PairCacheEntry] = [:]
+    private var gaugeMetaCache: [String: DiscoveredGauge] = [:]
     private var activeGaugeCache: [String: [FastGaugeTarget]] = [:]
     private var lastSourceResults: [UUID: [UUID: SourceFetchResult]] = [:]
     private var lastKnownPriceUSD: [UUID: Double] = [:]
@@ -78,22 +84,24 @@ actor AeroRewardsProvider: MonitorProvider {
 
         var scanPool = source.rpcPool
         scanPool.requireMonotonicBlock = false
+        scanPool.requestTimeoutSeconds = max(18, scanPool.requestTimeoutSeconds)
 
-        let gauges = try await resolveGauges(
+        // 1. Discover ALL (pool, gauge) pairs across the full factory (no 600 cap, lazy metadata!)
+        let pairs = try await resolvePoolGaugePairs(
             poolConfig: scanPool,
             multicall3Address: mc3,
             clFactoryAddress: source.clFactoryAddress,
             specificGaugeAddress: source.specificGaugeAddress,
             forceDiscovery: false
         )
-        guard !gauges.isEmpty else { return ([], 0) }
+        guard !pairs.isEmpty else { return ([], 0) }
 
         let addrWord = try ABICodec.encodeAddressWord(account)
         var probeCalls: [Multicall3Call] = []
-        probeCalls.reserveCapacity(gauges.count * 2)
-        for g in gauges {
-            probeCalls.append(Multicall3Call(target: g.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selStakedLength, words: [addrWord])))
-            probeCalls.append(Multicall3Call(target: g.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddress, words: [addrWord])))
+        probeCalls.reserveCapacity(pairs.count * 2)
+        for p in pairs {
+            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selStakedLength, words: [addrWord])))
+            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddress, words: [addrWord])))
         }
 
         let probeOutcome = try await RPCPoolClient.shared.executeMulticallWithHead(
@@ -106,18 +114,32 @@ actor AeroRewardsProvider: MonitorProvider {
         )
         let winnerClient = probeOutcome.winnerClient
 
-        var activeGauges: [(gauge: DiscoveredGauge, earnedDirect: Double?)] = []
-        for (i, g) in gauges.enumerated() {
+        var activePairs: [(pair: PoolGaugePair, earnedDirect: Double?)] = []
+        for (i, p) in pairs.enumerated() {
             let slen = probeOutcome.results[i * 2]
                 .flatMap { try? ABICodec.words(from: $0).first }
                 .map { Int(ABICodec.decodeUInt64(word: $0)) } ?? 0
             let earnDirect = probeOutcome.results[i * 2 + 1]
                 .flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) }
             if slen > 0 {
-                activeGauges.append((g, earnDirect))
+                activePairs.append((p, earnDirect))
             }
         }
-        guard !activeGauges.isEmpty else { return ([], gauges.count) }
+        guard !activePairs.isEmpty else { return ([], pairs.count) }
+
+        // 2. Fetch pool/token metadata ONLY for active gauges (massive speedup!)
+        let resolvedMeta = try await resolveMetadataForPairs(
+            preferredClient: winnerClient,
+            poolConfig: scanPool,
+            multicall3Address: mc3,
+            pairs: activePairs.map(\.pair)
+        )
+        let metaByPool = Dictionary(uniqueKeysWithValues: resolvedMeta.map { ($0.poolAddress.lowercased(), $0) })
+        let activeGauges: [(gauge: DiscoveredGauge, earnedDirect: Double?)] = activePairs.compactMap { item in
+            guard let g = metaByPool[item.pair.poolAddress.lowercased()] else { return nil }
+            return (g, item.earnedDirect)
+        }
+        guard !activeGauges.isEmpty else { return ([], pairs.count) }
 
         var detailCalls: [Multicall3Call] = []
         for item in activeGauges {
@@ -144,7 +166,7 @@ actor AeroRewardsProvider: MonitorProvider {
                 toQuery.append((item.gauge, item.earnedDirect, tids.count, tid, sqrtP, tick))
             }
         }
-        guard !toQuery.isEmpty else { return ([], gauges.count) }
+        guard !toQuery.isEmpty else { return ([], pairs.count) }
 
         var posCalls: [Multicall3Call] = []
         for q in toQuery {
@@ -205,7 +227,7 @@ actor AeroRewardsProvider: MonitorProvider {
             if abs(la - lb) > 0.01 { return la > lb }
             return a.tokenID < b.tokenID
         }
-        return (discovered, gauges.count)
+        return (discovered, pairs.count)
     }
 
     // MARK: - Main Aggregated Fetch (Multi-Chain + Multi-Position + Cross-Chain Price)
@@ -778,9 +800,13 @@ actor AeroRewardsProvider: MonitorProvider {
         )
         let isFilteringSubset = !selectedSet.isEmpty
 
-        // 1. Discover gauges via Multi-RPC Multicall3 (cached 10 min)
-        let gauges = try await resolveGauges(
-            poolConfig: source.rpcPool,
+        // 1. Discover ALL (pool, gauge) pairs across the full factory (no 600 cap, lazy metadata!)
+        var discoveryPool = source.rpcPool
+        discoveryPool.requireMonotonicBlock = false
+        discoveryPool.requestTimeoutSeconds = max(18, discoveryPool.requestTimeoutSeconds)
+
+        let pairs = try await resolvePoolGaugePairs(
+            poolConfig: discoveryPool,
             multicall3Address: mc3,
             clFactoryAddress: source.clFactoryAddress,
             specificGaugeAddress: source.specificGaugeAddress,
@@ -788,13 +814,16 @@ actor AeroRewardsProvider: MonitorProvider {
         )
 
         // 2. Race configured RPC pool on probe + optional piggybacked price pool + block head
+        var probePool = source.rpcPool
+        probePool.requestTimeoutSeconds = max(18, probePool.requestTimeoutSeconds)
+
         let addrWord = try ABICodec.encodeAddressWord(account)
         var probeCalls: [Multicall3Call] = []
-        probeCalls.reserveCapacity(gauges.count * 3 + 1)
-        for g in gauges {
-            probeCalls.append(Multicall3Call(target: g.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selStakedLength, words: [addrWord])))
-            probeCalls.append(Multicall3Call(target: g.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddress, words: [addrWord])))
-            probeCalls.append(Multicall3Call(target: g.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
+        probeCalls.reserveCapacity(pairs.count * 3 + 1)
+        for p in pairs {
+            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selStakedLength, words: [addrWord])))
+            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selEarnedAddress, words: [addrWord])))
+            probeCalls.append(Multicall3Call(target: p.gaugeAddress, callData: ABICodec.encodeCall(selector: ABICodec.selDeferredEmissions, words: [addrWord])))
         }
         let priceCallIndex: Int?
         if let pPool = piggybackPricePool, let pCall = ABICodec.pricePoolCall(for: pPool) {
@@ -805,7 +834,7 @@ actor AeroRewardsProvider: MonitorProvider {
         }
 
         let probeOutcome = try await RPCPoolClient.shared.executeMulticallWithHead(
-            pool: source.rpcPool,
+            pool: probePool,
             multicall3Address: mc3,
             calls: probeCalls,
             blockTag: "latest",
@@ -819,15 +848,15 @@ actor AeroRewardsProvider: MonitorProvider {
             piggybackPricePool.flatMap { ABICodec.decodePricePoolUSD(hexResult: probeResults[i], pool: $0) }
         }
 
-        struct ActiveGaugeHit {
-            let gauge: DiscoveredGauge
+        struct RawActiveHit {
+            let pair: PoolGaugePair
             let stakedLen: Int
             let earnedDirect: Double?
             let deferred: Double
         }
 
-        var activeHits: [ActiveGaugeHit] = []
-        for (i, g) in gauges.enumerated() {
+        var rawActiveHits: [RawActiveHit] = []
+        for (i, p) in pairs.enumerated() {
             let slen = probeResults[i * 3]
                 .flatMap { try? ABICodec.words(from: $0).first }
                 .map { Int(ABICodec.decodeUInt64(word: $0)) } ?? 0
@@ -837,8 +866,28 @@ actor AeroRewardsProvider: MonitorProvider {
                 .flatMap { try? ABICodec.decodeUInt256Scaled(hexResult: $0, decimals: 18) } ?? 0
 
             if slen > 0 || (!isFilteringSubset && ((earn ?? 0) > 0 || defe > 0)) {
-                activeHits.append(ActiveGaugeHit(gauge: g, stakedLen: slen, earnedDirect: earn, deferred: defe))
+                rawActiveHits.append(RawActiveHit(pair: p, stakedLen: slen, earnedDirect: earn, deferred: defe))
             }
+        }
+
+        struct ActiveGaugeHit {
+            let gauge: DiscoveredGauge
+            let stakedLen: Int
+            let earnedDirect: Double?
+            let deferred: Double
+        }
+
+        // Lazy metadata fetch: ONLY fetch token0/token1/symbol/decimals/tickSpacing for the user's active gauges!
+        let resolvedMeta = try await resolveMetadataForPairs(
+            preferredClient: winnerClient,
+            poolConfig: probePool,
+            multicall3Address: mc3,
+            pairs: rawActiveHits.map(\.pair)
+        )
+        let metaByPool = Dictionary(uniqueKeysWithValues: resolvedMeta.map { ($0.poolAddress.lowercased(), $0) })
+        let activeHits: [ActiveGaugeHit] = rawActiveHits.compactMap { raw in
+            guard let g = metaByPool[raw.pair.poolAddress.lowercased()] else { return nil }
+            return ActiveGaugeHit(gauge: g, stakedLen: raw.stakedLen, earnedDirect: raw.earnedDirect, deferred: raw.deferred)
         }
 
         // 3. Fetch stakedValues(account) + pool.slot0()
@@ -1094,7 +1143,7 @@ actor AeroRewardsProvider: MonitorProvider {
             anyOutOfRange: anyOutOfRange,
             positions: positions,
             dailyAeroRate: dailyAeroRate,
-            scannedGaugeCount: gauges.count,
+            scannedGaugeCount: pairs.count,
             inlinePriceUSD: inlinePriceUSD,
             latencyMs: latencyMs
         )
@@ -1205,15 +1254,15 @@ actor AeroRewardsProvider: MonitorProvider {
         )
     }
 
-    // MARK: - Discovery via Multi-RPC Multicall3
+    // MARK: - Discovery via Multi-RPC Multicall3 (Full-Factory + Lazy Metadata)
 
-    private func resolveGauges(
+    private func resolvePoolGaugePairs(
         poolConfig: RPCPoolConfig,
         multicall3Address: String,
         clFactoryAddress: String,
         specificGaugeAddress: String,
         forceDiscovery: Bool
-    ) async throws -> [DiscoveredGauge] {
+    ) async throws -> [PoolGaugePair] {
         let specificGauge = specificGaugeAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         if !specificGauge.isEmpty {
             let gaugeAddr = try ABICodec.normalizeAddress(specificGauge)
@@ -1226,18 +1275,13 @@ actor AeroRewardsProvider: MonitorProvider {
                 throw RPCError.invalidResponse("无法读取指定 Gauge 的 pool() 地址")
             }
             let poolAddr = ABICodec.decodeAddress(word: try ABICodec.words(from: poolHex)[0])
-            return try await fetchMetadataForPoolGauges(
-                preferredClient: outcome.winnerClient,
-                poolConfig: poolConfig,
-                multicall3Address: multicall3Address,
-                pairs: [(poolAddr, gaugeAddr)]
-            )
+            return [PoolGaugePair(poolAddress: poolAddr, gaugeAddress: gaugeAddr)]
         }
 
         let factoryAddr = try ABICodec.normalizeAddress(clFactoryAddress)
         let cacheKey = "\(poolConfig.cacheIdentity)|\(factoryAddr.lowercased())"
-        if !forceDiscovery, let cached = discoveryCache[cacheKey], Date().timeIntervalSince(cached.fetchedAt) < discoveryTTL {
-            return cached.gauges
+        if !forceDiscovery, let cached = pairDiscoveryCache[cacheKey], Date().timeIntervalSince(cached.fetchedAt) < discoveryTTL {
+            return cached.pairs
         }
 
         let lenOutcome = try await RPCPoolClient.shared.executeMulticallWithHead(
@@ -1249,7 +1293,8 @@ actor AeroRewardsProvider: MonitorProvider {
         let totalPools = Int(ABICodec.decodeUInt64(word: try ABICodec.words(from: lenHex)[0]))
         guard totalPools > 0 else { return [] }
 
-        let cap = min(totalPools, 600)
+        // Scan ALL pools in the factory (up to 10,000) via parallel chunked Multicall3 — never truncate at 600!
+        let cap = min(totalPools, 10_000)
         let poolCalls = (0..<cap).map { idx in
             Multicall3Call(target: factoryAddr, callData: ABICodec.encodeCall(selector: ABICodec.selAllPools, words: [ABICodec.encodeUInt64Word(UInt64(idx))]))
         }
@@ -1273,23 +1318,50 @@ actor AeroRewardsProvider: MonitorProvider {
             calls: gaugeCalls
         )
 
-        var pairs: [(String, String)] = []
+        var pairs: [PoolGaugePair] = []
+        pairs.reserveCapacity(pools.count)
         for (p, gHex) in zip(pools, gaugeRes) {
             guard let gHex, let w = try? ABICodec.words(from: gHex).first else { continue }
             let gAddr = ABICodec.decodeAddress(word: w)
             if !ABICodec.isZeroAddress(gAddr) {
-                pairs.append((p, gAddr))
+                pairs.append(PoolGaugePair(poolAddress: p, gaugeAddress: gAddr))
             }
         }
 
-        let discovered = try await fetchMetadataForPoolGauges(
-            preferredClient: lenOutcome.winnerClient,
-            poolConfig: poolConfig,
-            multicall3Address: multicall3Address,
-            pairs: pairs
-        )
-        discoveryCache[cacheKey] = DiscoveryCacheEntry(fetchedAt: Date(), gauges: discovered)
-        return discovered
+        pairDiscoveryCache[cacheKey] = PairCacheEntry(fetchedAt: Date(), pairs: pairs)
+        return pairs
+    }
+
+    private func resolveMetadataForPairs(
+        preferredClient: EthereumRPC,
+        poolConfig: RPCPoolConfig,
+        multicall3Address: String,
+        pairs: [PoolGaugePair]
+    ) async throws -> [DiscoveredGauge] {
+        guard !pairs.isEmpty else { return [] }
+
+        let poolPrefix = poolConfig.cacheIdentity
+        var missing: [PoolGaugePair] = []
+        for p in pairs {
+            let key = "\(poolPrefix)|\(p.poolAddress.lowercased())"
+            if gaugeMetaCache[key] == nil {
+                missing.append(p)
+            }
+        }
+
+        if !missing.isEmpty {
+            let fetched = try await fetchMetadataForPoolGauges(
+                preferredClient: preferredClient,
+                poolConfig: poolConfig,
+                multicall3Address: multicall3Address,
+                pairs: missing.map { ($0.poolAddress, $0.gaugeAddress) }
+            )
+            for g in fetched {
+                gaugeMetaCache["\(poolPrefix)|\(g.poolAddress.lowercased())"] = g
+            }
+        }
+
+        return pairs.compactMap { gaugeMetaCache["\(poolPrefix)|\($0.poolAddress.lowercased())"] }
     }
 
     private func fetchMetadataForPoolGauges(
