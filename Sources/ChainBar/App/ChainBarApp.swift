@@ -139,6 +139,17 @@ struct ChainBarMain {
         let heroTopContent = heroTop.renderContent(amount: 27.0502, symbol: "AERO", usd: 10.82)
         assert(heroTopContent.isStacked && heroTopContent.layoutMode == .stackedValueDetail && heroTopContent.topLine == "27.05" && heroTopContent.bottomLine == "$10.82", "Hero-top stacked layout mismatch: \(heroTopContent)")
         assert(heroTop.resolvedTopFontSize() > heroTop.resolvedBottomFontSize(), "Hero-top font hierarchy mismatch")
+
+        // Verify distinct non-conflicting alert icons & out-of-range warning toggle (Issue #10)
+        var alertOpt = StatusBarDisplayOptions()
+        assert(alertOpt.showOutOfRangeWarning == true, "showOutOfRangeWarning should default true")
+        assert(alertOpt.resolvedAlert(freshness: .critical, outOfRange: true) == .critical, "Critical should take top priority")
+        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Latency should resolve to yellow clock")
+        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == .outOfRange, "Out-of-range should resolve to purple range badge")
+        assert(StatusBarAlertKind.latency.sfSymbolName != StatusBarAlertKind.outOfRange.sfSymbolName, "Latency and out-of-range must use distinct symbols")
+        alertOpt.showOutOfRangeWarning = false
+        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == nil, "Disabled showOutOfRangeWarning must suppress out-of-range alert")
+        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Disabled showOutOfRangeWarning must NOT suppress RPC latency alert")
         var optPure4 = StatusBarDisplayOptions.presetPureNumber()
         optPure4.tokenDecimals = 4
         assert(optPure4.format(amount: 22.46521, symbol: "AERO", usd: 8.21) == "22.4652", "Pure 4-decimal failed")
@@ -432,7 +443,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
         guard let button = statusItem?.button else { return }
 
-        let hasAlert = (freshness != .fresh) || rangeWarning
+        let alert = display.resolvedAlert(freshness: freshness, outOfRange: rangeWarning)
+        let hasAlert = (alert != nil)
         let shouldShowIcon: Bool
         switch display.iconMode {
         case .always: shouldShowIcon = true
@@ -440,25 +452,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         case .hidden: shouldShowIcon = false
         }
 
+        if let alert {
+            button.toolTip = "\(controller.activeMonitor.name) · \(alert.tooltipHint)"
+        } else {
+            button.toolTip = controller.activeMonitor.name
+        }
+
         let resolvedIcon: (image: NSImage, isTinted: Bool)? = {
             guard shouldShowIcon else { return nil }
             let symbolName: String
             let tintColor: NSColor?
-            switch freshness {
-            case .critical:
-                symbolName = "exclamationmark.triangle.fill"
-                tintColor = .systemRed
-            case .warning:
-                symbolName = "exclamationmark.circle.fill"
-                tintColor = .systemYellow
-            case .fresh:
-                if rangeWarning {
-                    symbolName = "exclamationmark.circle.fill"
-                    tintColor = .systemOrange
-                } else {
-                    symbolName = display.iconStyle.sfSymbol(for: controller.activeMonitor.kind)
-                    tintColor = nil
+            if let alert {
+                symbolName = alert.sfSymbolName
+                switch alert {
+                case .critical: tintColor = .systemRed
+                case .latency: tintColor = .systemYellow
+                case .outOfRange: tintColor = .systemPurple
                 }
+            } else {
+                symbolName = display.iconStyle.sfSymbol(for: controller.activeMonitor.kind)
+                tintColor = nil
             }
 
             let ptSize: CGFloat = display.compactFont ? 11.0 : 12.0

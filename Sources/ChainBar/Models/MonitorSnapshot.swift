@@ -190,7 +190,10 @@ struct MonitorSnapshot: Equatable, Sendable {
     let rawDailyAmount: Double?
 
     let statusBarText: String
+    /// LP 仓位超出价格区间标记（独立于 RPC 同步状态，可由 showOutOfRangeWarning 开关控制）
     let statusBarBadgeWarning: Bool
+    /// 多链场景下部分链同步异常标记（始终视为延迟/警告，不受超区间警告开关影响）
+    let hasPartialSyncWarning: Bool
 
     let heroTitle: String
     let heroPrimaryValue: String
@@ -224,6 +227,7 @@ struct MonitorSnapshot: Equatable, Sendable {
         rawDailyAmount: Double?,
         statusBarText: String,
         statusBarBadgeWarning: Bool,
+        hasPartialSyncWarning: Bool = false,
         heroTitle: String,
         heroPrimaryValue: String,
         heroSecondaryValue: String?,
@@ -251,6 +255,7 @@ struct MonitorSnapshot: Equatable, Sendable {
         self.rawDailyAmount = rawDailyAmount
         self.statusBarText = statusBarText
         self.statusBarBadgeWarning = statusBarBadgeWarning
+        self.hasPartialSyncWarning = hasPartialSyncWarning
         self.heroTitle = heroTitle
         self.heroPrimaryValue = heroPrimaryValue
         self.heroSecondaryValue = heroSecondaryValue
@@ -299,7 +304,7 @@ struct MonitorSnapshot: Equatable, Sendable {
         if hasError { return .critical }
         let effectiveAge = max(blockAgeSeconds(at: now), fetchAgeSeconds(at: now))
         if effectiveAge >= 60 { return .critical }
-        if effectiveAge > 20 { return .warning }
+        if effectiveAge > 20 || hasPartialSyncWarning { return .warning }
         return .fresh
     }
 }

@@ -647,11 +647,11 @@ struct MainWindowView: View {
                                                 Spacer()
                                                 HStack(spacing: 5) {
                                                     Circle()
-                                                        .fill(pos.inRange ? Color.green : Color.orange)
+                                                        .fill(pos.inRange ? Color.green : Color.purple)
                                                         .frame(width: 7, height: 7)
                                                     Text(pos.inRange ? "区间内" : "超出区间")
                                                         .font(.system(size: 12, weight: .medium))
-                                                        .foregroundStyle(pos.inRange ? Color.primary : Color.orange)
+                                                        .foregroundStyle(pos.inRange ? Color.primary : Color.purple)
                                                 }
                                             }
 
@@ -1634,11 +1634,11 @@ struct MainWindowView: View {
                                         .font(.system(size: 11).monospacedDigit())
                                         .foregroundStyle(.secondary)
                                     Circle()
-                                        .fill(pos.inRange ? Color.green : Color.orange)
+                                        .fill(pos.inRange ? Color.green : Color.purple)
                                         .frame(width: 6, height: 6)
                                     Text(pos.inRange ? "区间内" : "超区间")
                                         .font(.system(size: 10.5))
-                                        .foregroundStyle(pos.inRange ? Color.secondary : Color.orange)
+                                        .foregroundStyle(pos.inRange ? Color.secondary : Color.purple)
                                 }
                             }
                             .toggleStyle(.checkbox)
@@ -2051,7 +2051,7 @@ struct MainWindowView: View {
             }
         }
 
-        Section("② 图标与前缀") {
+        Section("② 图标、前缀与告警提示") {
             Picker("前置图标", selection: $vm.draft.statusBarDisplay.iconMode) {
                 ForEach(StatusBarIconMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
@@ -2059,13 +2059,44 @@ struct MainWindowView: View {
             }
 
             if disp.iconMode != .hidden {
-                Picker("图标样式", selection: $vm.draft.statusBarDisplay.iconStyle) {
+                Picker("正常图标样式", selection: $vm.draft.statusBarDisplay.iconStyle) {
                     ForEach(StatusBarIconStyle.allCases) { style in
                         Label(style.displayName, systemImage: style.sfSymbol(for: vm.draft.kind))
                             .tag(style)
                     }
                 }
             }
+
+            if vm.draft.kind == .aeroRewards {
+                Toggle("仓位超出区间时在状态栏显示警告", isOn: $vm.draft.statusBarDisplay.showOutOfRangeWarning)
+            }
+
+            // Visual alert icon legend so users immediately recognize every status bar alert symbol
+            HStack(spacing: 12) {
+                Text("状态图例")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                HStack(spacing: 4) {
+                    Image(systemName: StatusBarAlertKind.critical.sfSymbolName)
+                        .foregroundStyle(.red)
+                    Text("断开 / 滞后>60s")
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: StatusBarAlertKind.latency.sfSymbolName)
+                        .foregroundStyle(.yellow)
+                    Text("延迟 20–60s")
+                }
+                if vm.draft.kind == .aeroRewards {
+                    HStack(spacing: 4) {
+                        Image(systemName: StatusBarAlertKind.outOfRange.sfSymbolName)
+                            .foregroundStyle(disp.showOutOfRangeWarning ? Color.purple : Color.secondary)
+                        Text(disp.showOutOfRangeWarning ? "超出区间" : "超出区间(已关)")
+                            .foregroundStyle(disp.showOutOfRangeWarning ? Color.primary : Color.secondary)
+                    }
+                }
+            }
+            .font(.system(size: 11))
 
             TextField("自定义前缀（留空不显示）", text: $vm.draft.statusBarDisplay.prefix, prompt: Text("例如 Aero / ◆"))
         }

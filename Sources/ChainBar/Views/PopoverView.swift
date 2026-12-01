@@ -134,7 +134,7 @@ struct PositionRangeTrack: View {
                     EmptyView()
                 }
                 .gaugeStyle(.accessoryLinearCapacity)
-                .tint(position.inRange ? Color.accentColor : Color.orange)
+                .tint(position.inRange ? Color.accentColor : Color.purple)
             }
 
             HStack {
@@ -308,11 +308,11 @@ struct PopoverView: View {
                                         Spacer()
                                         HStack(spacing: 4) {
                                             Circle()
-                                                .fill(pos.inRange ? Color.green : Color.orange)
+                                                .fill(pos.inRange ? Color.green : Color.purple)
                                                 .frame(width: 6, height: 6)
                                             Text(pos.inRange ? "区间内" : "超出区间")
                                                 .font(.system(size: 11.5))
-                                                .foregroundStyle(pos.inRange ? Color.secondary : Color.orange)
+                                                .foregroundStyle(pos.inRange ? Color.secondary : Color.purple)
                                         }
                                     }
 

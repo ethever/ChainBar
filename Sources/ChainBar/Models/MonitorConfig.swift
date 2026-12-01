@@ -672,6 +672,31 @@ enum StatusBarStackedAlignment: String, Codable, CaseIterable, Identifiable, Sen
     }
 }
 
+enum StatusBarAlertKind: Equatable, Sendable {
+    /// RPC 断开或区块严重滞后（>60s）— 红色感叹号三角
+    case critical
+    /// 区块/节点延迟（20–60s）或部分链同步异常 — 黄色时钟
+    case latency
+    /// LP 仓位超出设定价格区间（受 showOutOfRangeWarning 开关控制）— 紫色双向区间标
+    case outOfRange
+
+    var sfSymbolName: String {
+        switch self {
+        case .critical: return "exclamationmark.triangle.fill"
+        case .latency: return "clock.badge.exclamationmark.fill"
+        case .outOfRange: return "arrow.left.and.right.circle.fill"
+        }
+    }
+
+    var tooltipHint: String {
+        switch self {
+        case .critical: return "RPC 断开或区块滞后超过 60 秒"
+        case .latency: return "节点响应较慢或区块延迟（20–60 秒）"
+        case .outOfRange: return "LP 仓位超出价格区间（可在「状态栏外观」关闭此提示）"
+        }
+    }
+}
+
 struct StatusBarRenderedContent: Equatable, Sendable {
     let layoutMode: StatusBarLayoutMode
     let topLine: String
@@ -702,6 +727,8 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
     var iconMode: StatusBarIconMode = .always
     var iconStyle: StatusBarIconStyle = .templateDefault
+    /// 是否在状态栏用紫色区间图标提示 LP 超出区间（关闭后超区间不覆盖状态栏图标，仅保留 RPC 延迟/断连警告）
+    var showOutOfRangeWarning: Bool = true
     var prefix: String = ""
 
     var showTokenAmount: Bool = true
@@ -732,6 +759,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         dimSecondaryLine = try c.decodeIfPresent(Bool.self, forKey: .dimSecondaryLine) ?? true
         iconMode = try c.decodeIfPresent(StatusBarIconMode.self, forKey: .iconMode) ?? .always
         iconStyle = try c.decodeIfPresent(StatusBarIconStyle.self, forKey: .iconStyle) ?? .templateDefault
+        showOutOfRangeWarning = try c.decodeIfPresent(Bool.self, forKey: .showOutOfRangeWarning) ?? true
         prefix = try c.decodeIfPresent(String.self, forKey: .prefix) ?? ""
         showTokenAmount = try c.decodeIfPresent(Bool.self, forKey: .showTokenAmount) ?? true
         tokenDecimals = try c.decodeIfPresent(Int.self, forKey: .tokenDecimals) ?? 2
@@ -745,6 +773,20 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         showAPR = try c.decodeIfPresent(Bool.self, forKey: .showAPR) ?? false
         showAddressInPopover = try c.decodeIfPresent(Bool.self, forKey: .showAddressInPopover) ?? false
         showPositionID = try c.decodeIfPresent(Bool.self, forKey: .showPositionID) ?? false
+    }
+
+    func resolvedAlert(freshness: FreshnessLevel, outOfRange: Bool) -> StatusBarAlertKind? {
+        switch freshness {
+        case .critical:
+            return .critical
+        case .warning:
+            return .latency
+        case .fresh:
+            if outOfRange && showOutOfRangeWarning {
+                return .outOfRange
+            }
+            return nil
+        }
     }
 
     func resolvedTopFontSize() -> Double {
