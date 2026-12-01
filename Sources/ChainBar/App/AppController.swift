@@ -278,12 +278,21 @@ final class AppController: ObservableObject {
         await RPCPoolClient.shared.probeAllEnabled(pool: pool, multicall3Address: multicall3Address)
     }
 
+    func discoverStakedPositions(for source: AeroChainSource) async throws -> (positions: [DiscoveredStakedPosition], scannedGaugeCount: Int) {
+        try await MonitorProviderRegistry.aeroProvider.discoverStakedPositions(for: source)
+    }
+
     func copySummaryToClipboard() {
         guard let snap = state.latestSnapshot else { return }
         var lines: [String] = [
-            "[\(activeMonitor.name)] \(snap.heroPrimaryValue)" + (snap.heroSecondaryValue.map { " (\($0))" } ?? ""),
-            "区块 #\(snap.blockNumber) (\(NumberFormatterUtil.formatRelativeAge(snap.blockAgeSeconds()))) · 节点 \(snap.usedRPCLabel)"
+            "[\(activeMonitor.name)] \(snap.heroPrimaryValue)" + (snap.heroSecondaryValue.map { " (\($0))" } ?? "")
         ]
+        if snap.chainHeads.count > 1 {
+            let headLine = snap.chainHeads.map { "\($0.label) #\($0.blockNumber) (\($0.usedRPCLabel))" }.joined(separator: " · ")
+            lines.append("多链区块: \(headLine)")
+        } else {
+            lines.append("区块 #\(snap.blockNumber) (\(NumberFormatterUtil.formatRelativeAge(snap.blockAgeSeconds()))) · 节点 \(snap.usedRPCLabel)")
+        }
         if let rate = snap.dailyRateText {
             lines.append("产出速率: \(rate)")
         }
@@ -291,11 +300,13 @@ final class AppController: ObservableObject {
             lines.append("链上价格源: \(src)")
         }
         let showPosID = activeMonitor.statusBarDisplay.showPositionID
+        let multiChain = snap.chainHeads.count > 1
         for pos in snap.aeroPositions {
             let status = pos.inRange ? "区间内" : "超出区间"
             let liq = pos.liquidityUSD.map { NumberFormatterUtil.formatUSD($0) } ?? "-"
+            let chainPrefix = multiChain && !pos.chainLabel.isEmpty ? "[\(pos.chainLabel)] " : ""
             let idPrefix = showPosID ? "#\(pos.tokenID) " : ""
-            lines.append("\(idPrefix)\(pos.token0Symbol)/\(pos.token1Symbol) (\(status)): 流动性 \(liq), 待领 \(NumberFormatterUtil.formatToken(pos.earnedReward))")
+            lines.append("\(chainPrefix)\(idPrefix)\(pos.token0Symbol)/\(pos.token1Symbol) (tickSpacing \(pos.tickSpacing), \(status)): 流动性 \(liq), 待领 \(NumberFormatterUtil.formatToken(pos.earnedReward))")
         }
         let pb = NSPasteboard.general
         pb.clearContents()

@@ -16,6 +16,11 @@ struct ChainBarMain {
             return
         }
 
+        if args.contains("--test-base-price") {
+            runBasePriceProbeCLI()
+            return
+        }
+
         if let idx = args.firstIndex(of: "--render-screenshots") {
             let outDir = (idx + 1 < args.count) ? args[idx + 1] : "docs/screenshots"
             MainActor.assumeIsolated {
@@ -49,7 +54,9 @@ struct ChainBarMain {
             ("earned(address,uint256[])", "d942be03"),
             ("balanceOf(address)", "70a08231"),
             ("stakedValues(address)", "4b937763"),
-            ("positions(uint256)", "99fbab88")
+            ("positions(uint256)", "99fbab88"),
+            ("quoteExactInputSingle((address,address,uint256,int24,uint160))", "9e7defe6"),
+            ("getAmountOut(uint256,address)", "f140a35a")
         ]
         for (sig, expected) in cases {
             guard let got = try? ABICodec.selectorFromSignatureOrHex(sig), got == expected else {
@@ -74,7 +81,46 @@ struct ChainBarMain {
         let decodedV4Price = ABICodec.decodePricePoolUSD(hexResult: sqrtHex, pool: .ethereumUniswapV4xAeroUSDC()) ?? 0
         assert(abs(decodedV4Price - 0.36559) < 0.001, "Uniswap V4 price math failed: \(decodedV4Price)")
 
-        // Verify StatusBarDisplayOptions mix-and-match combinations
+        // Verify big-number scaled uint256 encoding (no UInt64 overflow for > 18.44 AERO) + Base QuoterV2 & V2 Quote (Issue #6)
+        let oneAeroWord = (try? ABICodec.encodeScaledAmountWord(1.0, decimals: 18)) ?? ""
+        assert(oneAeroWord == "0000000000000000000000000000000000000000000000000de0b6b3a7640000", "1e18 encode mismatch: \(oneAeroWord)")
+        let bigAeroWord = (try? ABICodec.encodeScaledAmountWord(1234.5, decimals: 18)) ?? ""
+        assert(ABICodec.decodeUInt256ToDouble(word: bigAeroWord) > 1.234e21, "Large uint256 scale overflowed: \(bigAeroWord)")
+
+        let baseQuoter = OnChainPricePoolConfig.baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1.0, crossChain: true)
+        let quoterCall = ABICodec.pricePoolCall(for: baseQuoter, actualBalance: 50.0)
+        assert(quoterCall?.callData.hasPrefix("0x9e7defe6") == true, "QuoterV2 calldata prefix invalid")
+        // 400483 (0x61c63) USDC raw = $0.400483 for 1 AERO
+        let quoterHex = "0x0000000000000000000000000000000000000000000000000000000000061c63"
+        let decodedQuoterPrice = ABICodec.decodePricePoolUSD(hexResult: quoterHex, pool: baseQuoter, actualBalance: 50.0) ?? 0
+        assert(abs(decodedQuoterPrice - 0.400483) < 0.00001, "Base QuoterV2 decode mismatch: \(decodedQuoterPrice)")
+
+        var actualBalQuoter = baseQuoter
+        actualBalQuoter.quoteInputMode = .actualBalance
+        // If 10 AERO yields $3.95 USDC (3_950_000 = 0x3c45e0), unit price = $0.395
+        let tenAeroOutHex = "0x00000000000000000000000000000000000000000000000000000000003c45e0"
+        let decodedActualPrice = ABICodec.decodePricePoolUSD(hexResult: tenAeroOutHex, pool: actualBalQuoter, actualBalance: 10.0) ?? 0
+        assert(abs(decodedActualPrice - 0.395) < 0.0001, "Actual-balance Quoter unit price mismatch: \(decodedActualPrice)")
+
+        let baseV2Q = OnChainPricePoolConfig.baseAerodromeV2QuoteAeroUSDC(quoteInputAmount: 1.0, crossChain: true)
+        assert(ABICodec.pricePoolCall(for: baseV2Q)?.callData.hasPrefix("0xf140a35a") == true, "Aerodrome V2 getAmountOut prefix invalid")
+
+        // Verify backward-compatible JSON decode for OnChainPricePoolConfig & AeroTemplateOptions
+        let legacyPoolJSON = #"{"poolType":"uniswap_v4","label":"V4","poolOrStateViewAddress":"0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227","v4PoolID":"0x09289be6aecf0391b22d9b1af27db7b29996cb27f7a296c0d01b2fdb148b58a0","quoteSymbol":"USDC","baseIsToken0":true,"baseDecimals":18,"quoteDecimals":6}"#.data(using: .utf8)!
+        let decodedPool = try! JSONDecoder().decode(OnChainPricePoolConfig.self, from: legacyPoolJSON)
+        assert(!decodedPool.useIndependentRPC && decodedPool.quoteInputMode == .fixedAmount && decodedPool.quoteInputAmount == 1.0, "Legacy OnChainPricePoolConfig decode failed")
+
+        let legacyAeroJSON = #"{"networkPreset":"ethereum","clFactoryAddress":"0xF4Fd2E6c5B60c5b365cd1B96DD6245E6D60414c2","positionManagerAddress":"0x4857DB576eE0e45F10525eC59527BfD10beeC60b","rewardSymbol":"AERO","specificGaugeAddress":"","pricePool":{"poolType":"uniswap_v4","label":"V4","poolOrStateViewAddress":"0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227","v4PoolID":"0x09289be6aecf0391b22d9b1af27db7b29996cb27f7a296c0d01b2fdb148b58a0","quoteSymbol":"USDC","baseIsToken0":true,"baseDecimals":18,"quoteDecimals":6}}"#.data(using: .utf8)!
+        let decodedAero = try! JSONDecoder().decode(AeroTemplateOptions.self, from: legacyAeroJSON)
+        assert(decodedAero.primarySelectedTokenIDs.isEmpty && decodedAero.extraSources.isEmpty, "Legacy AeroTemplateOptions decode failed")
+
+        // Verify StatusBarDisplayOptions mix-and-match combinations + cat icons (Issue #4) + top-large stacked layout (Issue #8)
+        assert(StatusBarIconStyle.catFill.sfSymbol(for: .aeroRewards) == "cat.fill", "cat.fill icon style mismatch")
+        assert(StatusBarIconStyle.catOutline.sfSymbol(for: .aeroRewards) == "cat", "cat icon style mismatch")
+        let heroTop = StatusBarDisplayOptions.presetStackedHeroTop()
+        let heroTopContent = heroTop.renderContent(amount: 27.0502, symbol: "AERO", usd: 10.82)
+        assert(heroTopContent.isStacked && heroTopContent.layoutMode == .stackedValueDetail && heroTopContent.topLine == "27.05" && heroTopContent.bottomLine == "$10.82", "Hero-top stacked layout mismatch: \(heroTopContent)")
+        assert(heroTop.resolvedTopFontSize() > heroTop.resolvedBottomFontSize(), "Hero-top font hierarchy mismatch")
         var optPure4 = StatusBarDisplayOptions.presetPureNumber()
         optPure4.tokenDecimals = 4
         assert(optPure4.format(amount: 22.46521, symbol: "AERO", usd: 8.21) == "22.4652", "Pure 4-decimal failed")
@@ -219,7 +265,8 @@ struct ChainBarMain {
                 }
                 for pos in fullSnap.aeroPositions {
                     let liqStr = pos.liquidityUSD.map { NumberFormatterUtil.formatUSD($0) } ?? "N/A"
-                    print("Position:   #\(pos.tokenID) \(pos.token0Symbol)/\(pos.token1Symbol) ts=\(pos.tickSpacing) inRange=\(pos.inRange) liq=\(liqStr) earned=\(NumberFormatterUtil.formatToken(pos.earnedReward))")
+                    let chainTag = pos.chainLabel.isEmpty ? "" : "[\(pos.chainLabel)] "
+                    print("Position:   \(chainTag)#\(pos.tokenID) \(pos.token0Symbol)/\(pos.token1Symbol) tickSpacing=\(pos.tickSpacing) inRange=\(pos.inRange) liq=\(liqStr) earned=\(NumberFormatterUtil.formatToken(pos.earnedReward))")
                     print("            price=\(String(format: "%.2f", pos.currentPrice)) [\(String(format: "%.2f", pos.rangeMinPrice)) .. \(String(format: "%.2f", pos.rangeMaxPrice))] \(pos.priceUnitLabel)")
                 }
                 fflush(stdout)
@@ -231,6 +278,47 @@ struct ChainBarMain {
             }
         }
 
+        sem.wait()
+    }
+
+    private static func runBasePriceProbeCLI() {
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            let pools: [(String, OnChainPricePoolConfig)] = [
+                ("Base Slipstream QuoterV2 (1 AERO)", .baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1.0, crossChain: true)),
+                ("Base Slipstream QuoterV2 (1000 AERO)", .baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1000.0, crossChain: true)),
+                ("Base Aerodrome V2 Quote (1 AERO)", .baseAerodromeV2QuoteAeroUSDC(quoteInputAmount: 1.0, crossChain: true)),
+                ("Base Aerodrome CL Spot (ts=100)", .baseAerodromeCLSpotAeroUSDC(crossChain: true))
+            ]
+            var rpcPool = RPCPoolConfig.defaultBase()
+            rpcPool.requireMonotonicBlock = false
+            do {
+                let calls = pools.compactMap { ABICodec.pricePoolCall(for: $0.1) }
+                let outcome = try await RPCPoolClient.shared.executeMulticallWithHead(
+                    pool: rpcPool,
+                    multicall3Address: MonitorItemConfig.canonicalMulticall3,
+                    calls: calls,
+                    blockTag: "latest",
+                    minBlockNumber: 0,
+                    expectedChainID: nil
+                )
+                print("=== Base Cross-Chain Price Probe (Chain \(outcome.head.chainID) · #\(outcome.head.blockNumber) · \(outcome.winner.displayLabel) · \(outcome.latencyMs)ms) ===")
+                for (i, item) in pools.enumerated() {
+                    let price = ABICodec.decodePricePoolUSD(hexResult: outcome.results[i], pool: item.1)
+                    guard let price, price > 0 else {
+                        fputs("FAIL: could not decode price for \(item.0)\n", stderr)
+                        exit(1)
+                    }
+                    print(String(format: "OK: %-38s => $%.6f USDC", (item.0 as NSString).utf8String!, price))
+                }
+                fflush(stdout)
+                exit(0)
+            } catch {
+                fputs("ERROR: \(error.localizedDescription)\n", stderr)
+                fflush(stderr)
+                exit(1)
+            }
+        }
         sem.wait()
     }
 }
@@ -382,23 +470,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         leadingIcon: NSImage?,
         isTintedAlert: Bool
     ) -> NSImage {
-        let topFont: NSFont
-        let botFont: NSFont
-        let topY: CGFloat
-        let botY: CGFloat
+        let topPt = CGFloat(display.resolvedTopFontSize())
+        let botPt = CGFloat(display.resolvedBottomFontSize())
+
+        let topWeight: NSFont.Weight
+        let botWeight: NSFont.Weight
+        let topAlpha: CGFloat
+        let botAlpha: CGFloat
 
         switch layoutMode {
+        case .stackedValueDetail:
+            topWeight = topPt >= botPt ? .semibold : .medium
+            botWeight = botPt > topPt ? .semibold : .regular
+            topAlpha = (display.dimSecondaryLine && botPt > topPt + 0.4) ? 0.65 : 1.0
+            botAlpha = (display.dimSecondaryLine && topPt >= botPt) ? 0.62 : 1.0
         case .stackedLabelValue:
-            topFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 7.5 : 8.2, weight: .semibold)
-            botFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 10.8 : 11.8, weight: .bold)
-            topY = display.compactFont ? 11.4 : 11.5
-            botY = display.compactFont ? -0.2 : -0.5
+            topWeight = topPt > botPt + 0.4 ? .semibold : .medium
+            botWeight = .bold
+            topAlpha = (display.dimSecondaryLine && botPt >= topPt) ? 0.68 : 1.0
+            botAlpha = (display.dimSecondaryLine && topPt > botPt + 0.4) ? 0.62 : 1.0
         default: // .stackedEqual
-            topFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 8.8 : 9.6, weight: .medium)
-            botFont = NSFont.monospacedDigitSystemFont(ofSize: display.compactFont ? 8.8 : 9.6, weight: .medium)
-            topY = display.compactFont ? 10.4 : 10.2
-            botY = display.compactFont ? 0.4 : 0.0
+            if topPt > botPt + 0.4 {
+                topWeight = .semibold
+                botWeight = .regular
+                topAlpha = 1.0
+                botAlpha = display.dimSecondaryLine ? 0.62 : 1.0
+            } else if botPt > topPt + 0.4 {
+                topWeight = .regular
+                botWeight = .semibold
+                topAlpha = display.dimSecondaryLine ? 0.68 : 1.0
+                botAlpha = 1.0
+            } else {
+                topWeight = .medium
+                botWeight = .medium
+                topAlpha = 1.0
+                botAlpha = 1.0
+            }
         }
+
+        let topFont = NSFont.monospacedDigitSystemFont(ofSize: topPt, weight: topWeight)
+        let botFont = NSFont.monospacedDigitSystemFont(ofSize: botPt, weight: botWeight)
+
+        let totalH: CGFloat = 22.0
+        // Exact cap-height & descender centering so any custom top/bottom font pair (6.5–13.5pt)
+        // stays vertically centered inside the 22pt macOS menu bar with zero clipping or overlap.
+        let topCap = max(4.5, topFont.capHeight)
+        let botCap = max(4.5, botFont.capHeight)
+        let gap = max(1.2, min(2.3, (totalH - topCap - botCap) * 0.26))
+        let visualStackH = topCap + gap + botCap
+        let botBaselineY = max(2.2, (totalH - visualStackH) / 2.0)
+        let topBaselineY = botBaselineY + botCap + gap
+        let botY = botBaselineY + botFont.descender
+        let topY = topBaselineY + topFont.descender
 
         let kern: CGFloat = display.compactFont ? -0.25 : -0.1
         let topMeasure = NSAttributedString(string: topLine, attributes: [.font: topFont, .kern: kern]).size()
@@ -409,7 +532,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let iconGap: CGFloat = (leadingIcon != nil) ? 3.5 : 0.0
         let padH: CGFloat = 1.0
         let totalW = max(12.0, padH + iconW + iconGap + textBlockW + padH)
-        let totalH: CGFloat = 22.0
 
         let alignment = display.stackedAlignment
         let drawIcon: NSImage? = {
@@ -421,7 +543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }()
 
         let img = NSImage(size: NSSize(width: totalW, height: totalH), flipped: false) { _ in
-            let textColor: NSColor = isTintedAlert ? .labelColor : .black
+            let baseColor: NSColor = isTintedAlert ? .labelColor : .black
 
             if let icon = drawIcon {
                 let iconSz = icon.size
@@ -447,12 +569,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
             let topAttrs: [NSAttributedString.Key: Any] = [
                 .font: topFont,
-                .foregroundColor: textColor,
+                .foregroundColor: baseColor.withAlphaComponent(topAlpha),
                 .kern: kern
             ]
             let botAttrs: [NSAttributedString.Key: Any] = [
                 .font: botFont,
-                .foregroundColor: textColor,
+                .foregroundColor: baseColor.withAlphaComponent(botAlpha),
                 .kern: kern
             ]
 

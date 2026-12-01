@@ -36,15 +36,28 @@ struct FreshnessStatusLine: View {
                     Text(NumberFormatterUtil.formatRelativeAge(blockAge))
                         .font(.system(size: 11, weight: .medium).monospacedDigit())
                         .foregroundStyle(level == .fresh ? Color.secondary : dotColor(for: level))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     Text("·")
                         .font(.system(size: 11))
                         .foregroundStyle(.quaternary)
 
-                    Text("#\(snap.blockNumber)")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    if snap.chainHeads.count > 1 {
+                        Text("\(snap.chainHeads.count) 链 · #\(snap.blockNumber)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .textSelection(.enabled)
+                    } else {
+                        Text("#\(snap.blockNumber)")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .textSelection(.enabled)
+                    }
 
                     if blockAge > 60 && fetchAge <= 20 && !hasError {
                         Text("节点滞后")
@@ -94,6 +107,14 @@ struct FreshnessStatusLine: View {
         let blockAge = snap.blockAgeSeconds(at: now)
         let fetchAge = snap.fetchAgeSeconds(at: now)
         let mc = snap.usedMulticall3 ? "Multicall3" : "批量 eth_call"
+        if snap.chainHeads.count > 1 {
+            let headDetails = snap.chainHeads.map { h in
+                let d = Date(timeIntervalSince1970: h.blockTimestamp)
+                let age = max(0, Int(now.timeIntervalSince1970 - h.blockTimestamp))
+                return "• \(h.label) (Chain \(h.chainID)): #\(h.blockNumber) (\(f.string(from: d)), \(NumberFormatterUtil.formatRelativeAge(age))) · \(h.usedRPCLabel) · \(h.latencyMs)ms"
+            }.joined(separator: "\n")
+            return "多链实时区块（\(snap.chainHeads.count) 条链）：\n\(headDetails)\n上次请求：\(NumberFormatterUtil.formatRelativeAge(fetchAge)) · \(mc) · 总耗时 \(snap.latencyMs)ms\n状态灯：绿 ≤20s · 黄 20–60s · 红 >60s"
+        }
         return "最新区块 #\(snap.blockNumber)（出块于 \(f.string(from: blockDate))，\(NumberFormatterUtil.formatRelativeAge(blockAge))）\n胜出节点：\(snap.usedRPCLabel)（\(snap.usedRPCURL)）\n上次请求：\(NumberFormatterUtil.formatRelativeAge(fetchAge)) · \(mc) · \(snap.latencyMs)ms\n状态灯：绿 ≤20s · 黄 20–60s · 红 >60s"
     }
 }
@@ -262,9 +283,21 @@ struct PopoverView: View {
                         Divider().padding(.horizontal, 16)
 
                         VStack(alignment: .leading, spacing: 12) {
+                            let isMultiChain = snap.chainHeads.count > 1
                             ForEach(snap.aeroPositions) { pos in
-                                VStack(alignment: .leading, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     HStack(spacing: 6) {
+                                        if isMultiChain && !pos.chainLabel.isEmpty {
+                                            Text(pos.chainLabel)
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(Color.accentColor)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                        .fill(Color.accentColor.opacity(0.14))
+                                                )
+                                        }
                                         Text("\(pos.token0Symbol) / \(pos.token1Symbol)")
                                             .font(.system(size: 13, weight: .medium))
                                         if controller.activeMonitor.statusBarDisplay.showPositionID {
@@ -284,6 +317,20 @@ struct PopoverView: View {
                                     }
 
                                     PositionRangeTrack(position: pos)
+
+                                    if snap.aeroPositions.count > 1 {
+                                        HStack(spacing: 8) {
+                                            if let liq = pos.liquidityUSD {
+                                                Text("流动性 \(NumberFormatterUtil.formatUSD(liq))")
+                                            }
+                                            Spacer()
+                                            let sym = snap.rawPrimarySymbol ?? "AERO"
+                                            Text("待领 \(NumberFormatterUtil.formatToken(pos.earnedReward)) \(sym)")
+                                                .fontWeight(.medium)
+                                        }
+                                        .font(.system(size: 10.5).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }

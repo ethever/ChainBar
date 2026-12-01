@@ -19,6 +19,13 @@ final class MainWindowViewModel: ObservableObject {
     @Published var saveToast = false
     @Published var copiedKey: String? = nil
 
+    // Multi-position scanner & multi-chain source UI state (Issues #5 & #7)
+    @Published var discoveredPositions: [UUID: [DiscoveredStakedPosition]] = [:]
+    @Published var scanningSourceIDs: Set<UUID> = []
+    @Published var scanStatusMessages: [UUID: String] = [:]
+    @Published var scanErrorMessages: [UUID: String] = [:]
+    @Published var expandedExtraSourceIDs: Set<UUID> = []
+
     init(controller: AppController, initialTab: MainWindowTab) {
         let active = controller.activeMonitor
         self.selectedID = active.id
@@ -31,6 +38,9 @@ final class MainWindowViewModel: ObservableObject {
         if let found = controller.config.monitors.first(where: { $0.id == id }) {
             draft = found
             probeResults = [:]
+            discoveredPositions = [:]
+            scanStatusMessages = [:]
+            scanErrorMessages = [:]
         }
     }
 
@@ -40,8 +50,9 @@ final class MainWindowViewModel: ObservableObject {
         draft.aeroOptions.positionManagerAddress = preset.defaultPositionManager
         draft.aeroOptions.pricePool = preset.defaultPricePool
         if preset == .baseMainnet {
-            let onlyDefaultEth = draft.rpcPool.endpoints.count == 1
-                && draft.rpcPool.endpoints[0].url == AeroNetworkPreset.ethereumMainnet.defaultRPCURL
+            let onlyDefaultEth = draft.rpcPool.endpoints.allSatisfy {
+                $0.url.contains("ethereum") || $0.url.contains("eth.")
+            }
             if onlyDefaultEth {
                 draft.rpcPool = .defaultBase()
             }
@@ -70,9 +81,9 @@ final class MainWindowViewModel: ObservableObject {
         }
     }
 
-    func probeSingle(_ endpoint: RPCEndpoint, controller: AppController) {
+    func probeSingle(_ endpoint: RPCEndpoint, multicall3: String? = nil, controller: AppController) {
         testingEndpointIDs.insert(endpoint.id)
-        let mc3 = draft.multicall3Address
+        let mc3 = multicall3 ?? draft.multicall3Address
         Task { [weak self] in
             let res = await controller.probeEndpoint(endpoint, multicall3Address: mc3)
             self?.probeResults[endpoint.id] = res
@@ -91,6 +102,68 @@ final class MainWindowViewModel: ObservableObject {
             }
             self?.isTestingAllRPCs = false
         }
+    }
+
+    func primaryAeroSourceFromDraft() -> AeroChainSource {
+        AeroChainSource(
+            id: draft.id,
+            enabled: true,
+            label: draft.aeroOptions.networkPreset.shortBadge,
+            networkPreset: draft.aeroOptions.networkPreset,
+            rpcPool: draft.rpcPool,
+            multicall3Address: draft.multicall3Address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? MonitorItemConfig.canonicalMulticall3
+                : draft.multicall3Address,
+            accountAddress: draft.accountAddress,
+            clFactoryAddress: draft.aeroOptions.clFactoryAddress,
+            positionManagerAddress: draft.aeroOptions.positionManagerAddress,
+            specificGaugeAddress: draft.aeroOptions.specificGaugeAddress,
+            selectedTokenIDs: draft.aeroOptions.primarySelectedTokenIDs
+        )
+    }
+
+    func scanStakedPositions(for source: AeroChainSource, controller: AppController) {
+        var resolved = source
+        if resolved.accountAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolved.accountAddress = draft.accountAddress
+        }
+        if resolved.multicall3Address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolved.multicall3Address = MonitorItemConfig.canonicalMulticall3
+        }
+
+        let sid = resolved.id
+        scanningSourceIDs.insert(sid)
+        scanErrorMessages.removeValue(forKey: sid)
+        scanStatusMessages[sid] = "正在扫描链上 Gauge 质押仓位…"
+
+        Task { [weak self] in
+            do {
+                let (found, gaugeCount) = try await controller.discoverStakedPositions(for: resolved)
+                self?.discoveredPositions[sid] = found
+                if found.isEmpty {
+                    self?.scanStatusMessages[sid] = "未在该地址发现已质押的 NFT 仓位（已扫描 \(gaugeCount) 个 Gauge）"
+                } else {
+                    self?.scanStatusMessages[sid] = "已扫描 \(gaugeCount) 个 Gauge，发现 \(found.count) 个已质押仓位（可多选勾选）"
+                }
+            } catch {
+                self?.scanErrorMessages[sid] = error.localizedDescription
+                self?.scanStatusMessages.removeValue(forKey: sid)
+            }
+            self?.scanningSourceIDs.remove(sid)
+        }
+    }
+
+    func addExtraSource(_ source: AeroChainSource) {
+        draft.aeroOptions.extraSources.append(source)
+        expandedExtraSourceIDs.insert(source.id)
+    }
+
+    func removeExtraSource(_ id: UUID) {
+        draft.aeroOptions.extraSources.removeAll { $0.id == id }
+        expandedExtraSourceIDs.remove(id)
+        discoveredPositions.removeValue(forKey: id)
+        scanStatusMessages.removeValue(forKey: id)
+        scanErrorMessages.removeValue(forKey: id)
     }
 
     func showSavedFeedback() {
@@ -457,8 +530,9 @@ struct MainWindowView: View {
 
                     // Staked Positions Section
                     if !snap.aeroPositions.isEmpty {
+                        let isMultiChain = snap.chainHeads.count > 1
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("质押仓位")
+                            Text(isMultiChain ? "质押仓位（已汇总 \(snap.chainHeads.count) 条链 · \(snap.aeroPositions.count) 个仓位）" : "质押仓位")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.secondary)
                                 .padding(.leading, 4)
@@ -468,6 +542,17 @@ struct MainWindowView: View {
                                     VStack(alignment: .leading, spacing: 0) {
                                         VStack(alignment: .leading, spacing: 10) {
                                             HStack(spacing: 8) {
+                                                if isMultiChain && !pos.chainLabel.isEmpty {
+                                                    Text(pos.chainLabel)
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(Color.accentColor)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(
+                                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                                .fill(Color.accentColor.opacity(0.14))
+                                                        )
+                                                }
                                                 Text("\(pos.token0Symbol) / \(pos.token1Symbol)")
                                                     .font(.system(size: 15, weight: .semibold))
                                                 if controller.activeMonitor.statusBarDisplay.showPositionID {
@@ -475,7 +560,7 @@ struct MainWindowView: View {
                                                         .font(.system(size: 12.5).monospacedDigit())
                                                         .foregroundStyle(.secondary)
                                                 }
-                                                Text("ts \(pos.tickSpacing)")
+                                                Text("tickSpacing \(pos.tickSpacing)")
                                                     .font(.system(size: 11))
                                                     .foregroundStyle(.tertiary)
                                                 Spacer()
@@ -496,6 +581,13 @@ struct MainWindowView: View {
                                         Divider()
 
                                         VStack(spacing: 8) {
+                                            if snap.aeroPositions.count > 1 {
+                                                let sym = snap.rawPrimarySymbol ?? "AERO"
+                                                metadataRow(
+                                                    label: "单仓待领 / 流动性",
+                                                    value: "\(NumberFormatterUtil.formatToken(pos.earnedReward)) \(sym) · \(pos.liquidityUSD.map { NumberFormatterUtil.formatUSD($0) } ?? "-")"
+                                                )
+                                            }
                                             metadataRow(
                                                 label: "仓位组成",
                                                 value: "\(NumberFormatterUtil.formatToken(pos.amount0, maxDecimals: 2)) \(pos.token0Symbol) + \(NumberFormatterUtil.formatToken(pos.amount1, maxDecimals: 4)) \(pos.token1Symbol)"
@@ -504,8 +596,8 @@ struct MainWindowView: View {
                                                 label: "Tick 范围",
                                                 value: "[\(pos.tickLower), \(pos.tickUpper)] · 当前 \(pos.currentTick)"
                                             )
-                                            copyableAddressRow(label: "Pool 合约", address: pos.poolAddress, key: "pool-\(pos.tokenID)")
-                                            copyableAddressRow(label: "Gauge 合约", address: pos.gaugeAddress, key: "gauge-\(pos.tokenID)")
+                                            copyableAddressRow(label: "Pool 合约", address: pos.poolAddress, key: "pool-\(pos.id)")
+                                            copyableAddressRow(label: "Gauge 合约", address: pos.gaugeAddress, key: "gauge-\(pos.id)")
                                         }
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 12)
@@ -527,16 +619,33 @@ struct MainWindowView: View {
 
                     // Quiet Infrastructure Footer
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text("胜出节点：\(snap.usedRPCLabel) (\(snap.usedRPCURL))")
-                            if let src = snap.priceSourceSummary {
-                                Text("·")
-                                Text("链上取价池：\(src)")
+                        if snap.chainHeads.count > 1 {
+                            let multiHeadText = snap.chainHeads
+                                .map { "\($0.label) #\($0.blockNumber) (\($0.usedRPCLabel))" }
+                                .joined(separator: " · ")
+                            Text("多链节点：\(multiHeadText)")
+                                .font(.system(size: 11).monospaced())
+                                .foregroundStyle(.tertiary)
+                                .textSelection(.enabled)
+                        } else {
+                            HStack(spacing: 6) {
+                                Text("胜出节点：\(snap.usedRPCLabel) (\(snap.usedRPCURL))")
+                                if let src = snap.priceSourceSummary {
+                                    Text("·")
+                                    Text("链上取价池：\(src)")
+                                }
                             }
+                            .font(.system(size: 11).monospaced())
+                            .foregroundStyle(.tertiary)
+                            .textSelection(.enabled)
                         }
-                        .font(.system(size: 11).monospaced())
-                        .foregroundStyle(.tertiary)
-                        .textSelection(.enabled)
+
+                        if snap.chainHeads.count > 1, let src = snap.priceSourceSummary {
+                            Text("链上取价源：\(src)")
+                                .font(.system(size: 11).monospaced())
+                                .foregroundStyle(.tertiary)
+                                .textSelection(.enabled)
+                        }
 
                         Text("访问策略：\(controller.activeMonitor.rpcPool.modeSummary)\(controller.activeMonitor.rpcPool.requireMonotonicBlock ? " · 区块号单调递增校验已开启" : "") · 休眠与熄屏自动暂停")
                             .font(.system(size: 11))
@@ -725,13 +834,53 @@ struct MainWindowView: View {
             dailyAmount: sample.daily,
             aprPercent: sample.apr
         )
+        let topPt = disp.resolvedTopFontSize()
+        let botPt = disp.resolvedBottomFontSize()
+
+        let topWeight: Font.Weight
+        let botWeight: Font.Weight
+        let topOpacity: Double
+        let botOpacity: Double
+        switch rendered.layoutMode {
+        case .stackedValueDetail:
+            topWeight = topPt >= botPt ? .semibold : .medium
+            botWeight = botPt > topPt ? .semibold : .regular
+            topOpacity = (disp.dimSecondaryLine && botPt > topPt + 0.4) ? 0.65 : 1.0
+            botOpacity = (disp.dimSecondaryLine && topPt >= botPt) ? 0.62 : 1.0
+        case .stackedLabelValue:
+            topWeight = topPt > botPt + 0.4 ? .semibold : .medium
+            botWeight = .bold
+            topOpacity = (disp.dimSecondaryLine && botPt >= topPt) ? 0.68 : 1.0
+            botOpacity = (disp.dimSecondaryLine && topPt > botPt + 0.4) ? 0.62 : 1.0
+        default:
+            if topPt > botPt + 0.4 {
+                topWeight = .semibold; botWeight = .regular
+                topOpacity = 1.0; botOpacity = disp.dimSecondaryLine ? 0.62 : 1.0
+            } else if botPt > topPt + 0.4 {
+                topWeight = .regular; botWeight = .semibold
+                topOpacity = disp.dimSecondaryLine ? 0.68 : 1.0; botOpacity = 1.0
+            } else {
+                topWeight = .medium; botWeight = .medium
+                topOpacity = 1.0; botOpacity = 1.0
+            }
+        }
+
+        let subtitle: String = {
+            var parts = [disp.layoutMode.shortName]
+            if disp.compactFont { parts.append("紧凑") }
+            if rendered.isStacked {
+                parts.append(disp.stackedAlignment.displayName)
+                parts.append(String(format: "上 %.1f / 下 %.1fpt", topPt, botPt))
+            }
+            return parts.joined(separator: " · ")
+        }()
 
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("状态栏实时预览")
                     .font(.system(size: 12, weight: .semibold))
-                Text("\(disp.layoutMode.shortName)\(disp.compactFont ? " · 紧凑" : "")\(rendered.isStacked ? " · \(disp.stackedAlignment.displayName)" : "")")
-                    .font(.system(size: 10.5))
+                Text(subtitle)
+                    .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
 
@@ -751,20 +900,14 @@ struct MainWindowView: View {
                         case .trailing: return .trailing
                         }
                     }()
-                    VStack(alignment: hAlign, spacing: rendered.layoutMode == .stackedLabelValue ? -1.5 : -1) {
+                    VStack(alignment: hAlign, spacing: -1.5) {
                         Text(rendered.topLine)
-                            .font(
-                                rendered.layoutMode == .stackedLabelValue
-                                    ? .system(size: disp.compactFont ? 7.5 : 8.2, weight: .semibold).monospacedDigit()
-                                    : .system(size: disp.compactFont ? 8.8 : 9.6, weight: .medium).monospacedDigit()
-                            )
+                            .font(.system(size: topPt, weight: topWeight).monospacedDigit())
+                            .opacity(topOpacity)
                             .lineLimit(1)
                         Text(bottom)
-                            .font(
-                                rendered.layoutMode == .stackedLabelValue
-                                    ? .system(size: disp.compactFont ? 10.8 : 11.8, weight: .bold).monospacedDigit()
-                                    : .system(size: disp.compactFont ? 8.8 : 9.6, weight: .medium).monospacedDigit()
-                            )
+                            .font(.system(size: botPt, weight: botWeight).monospacedDigit())
+                            .opacity(botOpacity)
                             .lineLimit(1)
                     }
                 } else if !rendered.topLine.isEmpty {
@@ -794,9 +937,11 @@ struct MainWindowView: View {
         let sampleSymbol = sample.symbol
 
         return Section {
-            // Quick presets (including 2-row compact presets for Issue #1)
+            // Quick presets (including top-large stacked hero preset for Issue #8 & Issue #1)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
+                    Button("上大下小") { vm.draft.statusBarDisplay = .presetStackedHeroTop() }
+                        .controlSize(.small)
                     Button("双层紧凑") { vm.draft.statusBarDisplay = .presetStackedCompact() }
                         .controlSize(.small)
                     Button("上小下大") { vm.draft.statusBarDisplay = .presetStackedLabelValue() }
@@ -805,14 +950,14 @@ struct MainWindowView: View {
                         .controlSize(.small)
                     Button("隐藏 \(sampleSymbol)") { vm.draft.statusBarDisplay = .presetCompactDual() }
                         .controlSize(.small)
-                    Button("极简纯数字") { vm.draft.statusBarDisplay = .presetPureNumber() }
+                    Button("纯数字") { vm.draft.statusBarDisplay = .presetPureNumber() }
                         .controlSize(.small)
                     Button("仅美元") { vm.draft.statusBarDisplay = .presetUSDOnly() }
                         .controlSize(.small)
                 }
             }
 
-            // Layout & density controls (Issue #1)
+            // Layout & density controls (Issues #1 & #8)
             Picker("布局模式", selection: $vm.draft.statusBarDisplay.layoutMode) {
                 ForEach(StatusBarLayoutMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
@@ -828,9 +973,61 @@ struct MainWindowView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+
+                HStack(spacing: 12) {
+                    Stepper(
+                        value: Binding(
+                            get: { disp.resolvedTopFontSize() },
+                            set: { vm.draft.statusBarDisplay.topFontSize = ($0 * 2).rounded() / 2 }
+                        ),
+                        in: 6.5...13.5,
+                        step: 0.5
+                    ) {
+                        Text(
+                            disp.topFontSize > 0
+                                ? String(format: "上行字号：%.1f pt", disp.resolvedTopFontSize())
+                                : String(format: "上行字号：自动 (%.1f pt)", disp.resolvedTopFontSize())
+                        )
+                        .monospacedDigit()
+                    }
+
+                    Spacer()
+
+                    Stepper(
+                        value: Binding(
+                            get: { disp.resolvedBottomFontSize() },
+                            set: { vm.draft.statusBarDisplay.bottomFontSize = ($0 * 2).rounded() / 2 }
+                        ),
+                        in: 6.5...13.0,
+                        step: 0.5
+                    ) {
+                        Text(
+                            disp.bottomFontSize > 0
+                                ? String(format: "下行字号：%.1f pt", disp.resolvedBottomFontSize())
+                                : String(format: "下行字号：自动 (%.1f pt)", disp.resolvedBottomFontSize())
+                        )
+                        .monospacedDigit()
+                    }
+                }
+
+                if disp.topFontSize > 0 || disp.bottomFontSize > 0 {
+                    HStack {
+                        Text("已自定义双行字号，可在上方预览条实时对比清晰度")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("恢复自动字号") {
+                            vm.draft.statusBarDisplay.topFontSize = 0
+                            vm.draft.statusBarDisplay.bottomFontSize = 0
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+
+                Toggle("柔化较小副行亮度（让主余额数字更突出）", isOn: $vm.draft.statusBarDisplay.dimSecondaryLine)
             }
 
-            // Icon controls
+            // Icon controls (Issue #4: includes cat.fill & cat)
             Picker("前置图标", selection: $vm.draft.statusBarDisplay.iconMode) {
                 ForEach(StatusBarIconMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
@@ -888,6 +1085,9 @@ struct MainWindowView: View {
                     if disp.layoutMode == .stackedLabelValue {
                         Text("代币大字在下（上小美元）").tag(StatusBarValueOrder.tokenFirst)
                         Text("美元大字在下（上小代币）").tag(StatusBarValueOrder.usdFirst)
+                    } else if disp.layoutMode == .stackedValueDetail {
+                        Text("代币在上（大字） / 美元在下（小字）").tag(StatusBarValueOrder.tokenFirst)
+                        Text("美元在上（大字） / 代币在下（小字）").tag(StatusBarValueOrder.usdFirst)
                     } else if disp.layoutMode == .stackedEqual {
                         Text("代币在上 / 美元在下").tag(StatusBarValueOrder.tokenFirst)
                         Text("美元在上 / 代币在下").tag(StatusBarValueOrder.usdFirst)
@@ -1094,8 +1294,8 @@ struct MainWindowView: View {
     private var templateSpecificSections: some View {
         switch vm.draft.kind {
         case .aeroRewards:
-            Section("Aero 协议配置") {
-                Picker("网络预设", selection: Binding(
+            Section {
+                Picker("主链网络预设", selection: Binding(
                     get: { vm.draft.aeroOptions.networkPreset },
                     set: { newPreset in
                         vm.draft.aeroOptions.networkPreset = newPreset
@@ -1107,6 +1307,14 @@ struct MainWindowView: View {
                     }
                 }
 
+                // Primary chain staked NFT position scanner & multi-select (Issue #7)
+                stakedPositionPickerBlock(
+                    sourceID: vm.draft.id,
+                    sourceBuilder: { vm.primaryAeroSourceFromDraft() },
+                    selectedTokenIDs: $vm.draft.aeroOptions.primarySelectedTokenIDs,
+                    canScan: isAddressValid && !vm.draft.rpcPool.enabledEndpoints.isEmpty
+                )
+
                 DisclosureGroup("高级合约地址", isExpanded: $vm.showAdvancedAero) {
                     TextField("CLFactory", text: $vm.draft.aeroOptions.clFactoryAddress)
                         .font(.system(.caption, design: .monospaced))
@@ -1116,15 +1324,29 @@ struct MainWindowView: View {
                     TextField("指定单个 Gauge（留空自动扫描）", text: $vm.draft.aeroOptions.specificGaugeAddress)
                         .font(.system(.caption, design: .monospaced))
                 }
+            } header: {
+                Text("Aero 主链协议与仓位筛选")
+            } footer: {
+                Text("留空筛选时自动跟踪该钱包全部已质押仓位；点击「扫描已质押仓位」后可勾选指定单个或多个 NFT。")
+                    .font(.caption2)
             }
 
+            extraChainSourcesSection
+
+            let isPrimaryBase = vm.draft.aeroOptions.networkPreset == .baseMainnet
             onChainPricePoolSection(
                 pool: $vm.draft.aeroOptions.pricePool,
-                presets: [
-                    ("ETH · UniV4 xAERO/USDC", .ethereumUniswapV4xAeroUSDC()),
-                    ("ETH · Aero CL xAERO/USDT", .ethereumAeroCLxAeroUSDT()),
-                    ("Base · Aero V2 AERO/USDC", .baseAerodromeAeroUSDC())
-                ]
+                primaryPresets: [
+                    ("Base QuoterV2 (1 AERO)", .baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1.0, crossChain: !isPrimaryBase)),
+                    ("Base CL 深度现货", .baseAerodromeCLSpotAeroUSDC(crossChain: !isPrimaryBase)),
+                    ("Base V2 Quote (1 AERO)", .baseAerodromeV2QuoteAeroUSDC(quoteInputAmount: 1.0, crossChain: !isPrimaryBase))
+                ],
+                secondaryPresets: [
+                    ("ETH UniV4 xAERO/USDC", .ethereumUniswapV4xAeroUSDC()),
+                    ("ETH Aero CL xAERO/USDT", .ethereumAeroCLxAeroUSDT()),
+                    ("Base V2 储备价", .baseAerodromeAeroUSDC())
+                ],
+                rewardSymbol: vm.draft.aeroOptions.rewardSymbol.isEmpty ? "AERO" : vm.draft.aeroOptions.rewardSymbol
             )
 
         case .tokenBalance:
@@ -1136,10 +1358,14 @@ struct MainWindowView: View {
 
             onChainPricePoolSection(
                 pool: $vm.draft.tokenBalanceOptions.pricePool,
-                presets: [
+                primaryPresets: [
                     ("ETH · Aero CL USDC/WETH", .ethereumAeroUSDCWETH()),
                     ("ETH · UniV4 xAERO/USDC", .ethereumUniswapV4xAeroUSDC())
-                ]
+                ],
+                secondaryPresets: [
+                    ("Base QuoterV2 (1 AERO)", .baseAerodromeSlipstreamQuoterAeroUSDC(crossChain: true))
+                ],
+                rewardSymbol: vm.draft.tokenBalanceOptions.customSymbol.isEmpty ? "TOKEN" : vm.draft.tokenBalanceOptions.customSymbol
             )
 
         case .customEthCall:
@@ -1155,11 +1381,420 @@ struct MainWindowView: View {
         }
     }
 
+    // MARK: - Staked NFT Position Scanner & Multi-Select (Issue #7)
+
+    @ViewBuilder
+    private func stakedPositionPickerBlock(
+        sourceID: UUID,
+        sourceBuilder: @escaping () -> AeroChainSource,
+        selectedTokenIDs: Binding<[String]>,
+        canScan: Bool
+    ) -> some View {
+        let isScanning = vm.scanningSourceIDs.contains(sourceID)
+        let discovered = vm.discoveredPositions[sourceID] ?? []
+        let selectedCount = selectedTokenIDs.wrappedValue.count
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("监控仓位筛选")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text(selectedCount == 0
+                        ? "当前：自动跟踪该链下全部已质押仓位"
+                        : "当前：仅跟踪已勾选的 \(selectedCount) 个 NFT 仓位")
+                        .font(.caption)
+                        .foregroundStyle(selectedCount == 0 ? Color.secondary : Color.accentColor)
+                }
+
+                Spacer()
+
+                if selectedCount > 0 {
+                    Button("全部自动") {
+                        selectedTokenIDs.wrappedValue = []
+                    }
+                    .controlSize(.small)
+                    .help("清空筛选并恢复自动聚合全部已质押仓位")
+                }
+
+                Button {
+                    vm.scanStakedPositions(for: sourceBuilder(), controller: controller)
+                } label: {
+                    HStack(spacing: 5) {
+                        if isScanning {
+                            ProgressView().controlSize(.small).scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 11))
+                        }
+                        Text(isScanning ? "扫描中…" : "扫描已质押仓位")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isScanning || !canScan)
+                .help("直连当前 RPC 扫描该地址在各 Gauge 中质押的 NFT 仓位")
+            }
+
+            if let err = vm.scanErrorMessages[sourceID] {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if let status = vm.scanStatusMessages[sourceID] {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !discovered.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(discovered) { pos in
+                        let isChecked = selectedTokenIDs.wrappedValue.isEmpty
+                            || selectedTokenIDs.wrappedValue.contains(pos.tokenID)
+                        let isOnlyRemainingChecked = !selectedTokenIDs.wrappedValue.isEmpty
+                            && selectedTokenIDs.wrappedValue.count == 1
+                            && selectedTokenIDs.wrappedValue.contains(pos.tokenID)
+
+                        HStack(spacing: 8) {
+                            Toggle(isOn: Binding(
+                                get: { isChecked },
+                                set: { newVal in
+                                    let allIDs = discovered.map(\.tokenID)
+                                    if newVal {
+                                        if !selectedTokenIDs.wrappedValue.isEmpty,
+                                           !selectedTokenIDs.wrappedValue.contains(pos.tokenID) {
+                                            selectedTokenIDs.wrappedValue.append(pos.tokenID)
+                                        }
+                                    } else {
+                                        if selectedTokenIDs.wrappedValue.isEmpty {
+                                            let remaining = allIDs.filter { $0 != pos.tokenID }
+                                            if !remaining.isEmpty {
+                                                selectedTokenIDs.wrappedValue = remaining
+                                            }
+                                        } else if selectedTokenIDs.wrappedValue.count > 1 {
+                                            selectedTokenIDs.wrappedValue.removeAll { $0 == pos.tokenID }
+                                        }
+                                    }
+                                }
+                            )) {
+                                HStack(spacing: 6) {
+                                    Text("\(pos.token0Symbol) / \(pos.token1Symbol)")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                    Text("tickSpacing \(pos.tickSpacing)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.tertiary)
+                                    Text("#\(pos.tokenID)")
+                                        .font(.system(size: 11).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Circle()
+                                        .fill(pos.inRange ? Color.green : Color.orange)
+                                        .frame(width: 6, height: 6)
+                                    Text(pos.inRange ? "区间内" : "超区间")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(pos.inRange ? Color.secondary : Color.orange)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .disabled(isOnlyRemainingChecked)
+
+                            Spacer()
+
+                            VStack(alignment: .trailing, spacing: 1) {
+                                if let liq = pos.liquidityUSD {
+                                    Text(NumberFormatterUtil.formatUSD(liq))
+                                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                }
+                                Text("待领 \(NumberFormatterUtil.formatToken(pos.earnedReward))")
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+                        )
+                    }
+                }
+            } else if selectedCount > 0 {
+                // Show previously saved tokenID filters even before clicking Scan in this session
+                HStack(spacing: 6) {
+                    Text("已固定 NFT ID：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(selectedTokenIDs.wrappedValue, id: \.self) { tid in
+                        HStack(spacing: 3) {
+                            Text("#\(tid)")
+                                .font(.system(size: 11).monospacedDigit())
+                            Button {
+                                selectedTokenIDs.wrappedValue.removeAll { $0 == tid }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10))
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.12))
+                        )
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    // MARK: - Multi-Chain / Extra Aero Sources (Issue #5)
+
+    private var extraChainSourcesSection: some View {
+        Section {
+            if vm.draft.aeroOptions.extraSources.isEmpty {
+                Text("当前仅监控上方主链。如需同时汇总 Base Aerodrome 或其它钱包/链上的已质押 NFT 仓位，点击下方按钮即可添加。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach($vm.draft.aeroOptions.extraSources) { $source in
+                    let srcID = source.id
+                    let isExpanded = Binding<Bool>(
+                        get: { vm.expandedExtraSourceIDs.contains(srcID) },
+                        set: { open in
+                            if open {
+                                vm.expandedExtraSourceIDs.insert(srcID)
+                            } else {
+                                vm.expandedExtraSourceIDs.remove(srcID)
+                            }
+                        }
+                    )
+
+                    DisclosureGroup(isExpanded: isExpanded) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text("标签")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 48, alignment: .leading)
+                                TextField("链标签", text: $source.label, prompt: Text("Base / ETH"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 100)
+
+                                Picker("预设", selection: Binding(
+                                    get: { source.networkPreset },
+                                    set: { newPreset in
+                                        source.networkPreset = newPreset
+                                        if newPreset != .custom {
+                                            source.label = newPreset.shortBadge
+                                            source.clFactoryAddress = newPreset.defaultCLFactory
+                                            source.positionManagerAddress = newPreset.defaultPositionManager
+                                            source.rpcPool = newPreset.defaultRPCPool
+                                        }
+                                    }
+                                )) {
+                                    ForEach(AeroNetworkPreset.allCases) { p in
+                                        Text(p.displayName).tag(p)
+                                    }
+                                }
+                            }
+
+                            HStack(spacing: 8) {
+                                Text("钱包")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 48, alignment: .leading)
+                                TextField("钱包地址", text: $source.accountAddress, prompt: Text("留空则沿用主钱包地址"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(.caption, design: .monospaced))
+                            }
+
+                            // Compact RPC endpoints for this extra chain
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("该链 RPC 节点")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button {
+                                        source.rpcPool.endpoints.append(RPCEndpoint(label: "", url: "", enabled: true))
+                                    } label: {
+                                        Label("加节点", systemImage: "plus")
+                                    }
+                                    .controlSize(.mini)
+                                }
+
+                                ForEach($source.rpcPool.endpoints) { $ep in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Toggle("", isOn: $ep.enabled)
+                                                .labelsHidden()
+                                                .toggleStyle(.checkbox)
+                                            TextField("名称", text: $ep.label, prompt: Text("节点名"))
+                                                .labelsHidden()
+                                                .textFieldStyle(.roundedBorder)
+                                                .frame(width: 100)
+                                            TextField("URL", text: $ep.url, prompt: Text("https://..."))
+                                                .labelsHidden()
+                                                .textFieldStyle(.roundedBorder)
+                                                .font(.system(.caption, design: .monospaced))
+                                            Button {
+                                                vm.probeSingle(ep, multicall3: source.multicall3Address, controller: controller)
+                                            } label: {
+                                                if vm.testingEndpointIDs.contains(ep.id) {
+                                                    ProgressView().controlSize(.small).scaleEffect(0.65)
+                                                } else {
+                                                    Image(systemName: "antenna.radiowaves.left.and.right")
+                                                        .font(.system(size: 10.5))
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                            .disabled(vm.testingEndpointIDs.contains(ep.id) || ep.url.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                                            Button {
+                                                if source.rpcPool.endpoints.count > 1 {
+                                                    source.rpcPool.endpoints.removeAll { $0.id == ep.id }
+                                                }
+                                            } label: {
+                                                Image(systemName: "minus.circle")
+                                                    .font(.system(size: 11))
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .foregroundStyle(.secondary)
+                                            .disabled(source.rpcPool.endpoints.count <= 1)
+                                        }
+                                        if let res = vm.probeResults[ep.id] {
+                                            Text(res.message)
+                                                .font(.system(size: 10.5).monospacedDigit())
+                                                .foregroundStyle(res.success ? Color.secondary : Color.red)
+                                                .padding(.leading, 22)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Divider()
+
+                            let effectiveAddr = source.accountAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? vm.draft.accountAddress
+                                : source.accountAddress
+                            let sourceAddrValid = (try? ABICodec.normalizeAddress(effectiveAddr)) != nil
+
+                            stakedPositionPickerBlock(
+                                sourceID: srcID,
+                                sourceBuilder: { source },
+                                selectedTokenIDs: $source.selectedTokenIDs,
+                                canScan: sourceAddrValid && !source.rpcPool.enabledEndpoints.isEmpty
+                            )
+
+                            HStack(spacing: 8) {
+                                Text("CLFactory")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 64, alignment: .leading)
+                                TextField("CLFactory", text: $source.clFactoryAddress)
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                            }
+                            HStack(spacing: 8) {
+                                Text("PosManager")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 64, alignment: .leading)
+                                TextField("PositionManager", text: $source.positionManagerAddress)
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                            }
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: $source.enabled)
+                                .labelsHidden()
+                                .toggleStyle(.checkbox)
+
+                            Text(source.displayBadge)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(source.enabled ? Color.accentColor : Color.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill((source.enabled ? Color.accentColor : Color.secondary).opacity(0.14))
+                                )
+
+                            Text(source.networkPreset.displayName)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(source.enabled ? .primary : .secondary)
+
+                            Text(source.selectedTokenIDs.isEmpty ? "全部仓位" : "已选 \(source.selectedTokenIDs.count) 仓")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            Spacer()
+
+                            Button {
+                                vm.removeExtraSource(srcID)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11))
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .help("移除此多链来源")
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    vm.addExtraSource(.presetBaseAerodrome())
+                } label: {
+                    Label("添加 Base (Aerodrome)", systemImage: "plus")
+                }
+                .controlSize(.small)
+
+                Button {
+                    vm.addExtraSource(.presetEthereumAero())
+                } label: {
+                    Label("添加 Ethereum (Aero)", systemImage: "plus")
+                }
+                .controlSize(.small)
+
+                Button {
+                    var custom = AeroChainSource.presetBaseAerodrome()
+                    custom.networkPreset = .custom
+                    custom.label = "Custom"
+                    vm.addExtraSource(custom)
+                } label: {
+                    Label("自定义链", systemImage: "plus")
+                }
+                .controlSize(.small)
+            }
+        } header: {
+            Text("多链 / 额外仓位聚合（不同链 NFT 统一汇总）")
+        } footer: {
+            Text("支持将 Ethereum 与 Base 等多条链上的 Aero / Aerodrome 质押 NFT 仓位并发拉取并汇总到同一状态栏；每条链维护独立的 RPC 节点池与区块水位。")
+                .font(.caption2)
+        }
+    }
+
+    // MARK: - On-Chain Price Source & Cross-Chain Quoter (Issue #6)
+
     @ViewBuilder
     private func onChainPricePoolSection(
         pool: Binding<OnChainPricePoolConfig>,
-        presets: [(String, OnChainPricePoolConfig)]
+        primaryPresets: [(String, OnChainPricePoolConfig)],
+        secondaryPresets: [(String, OnChainPricePoolConfig)],
+        rewardSymbol: String
     ) -> some View {
+        let currentPool = pool.wrappedValue
         Section {
             Picker("价格来源方式", selection: pool.poolType) {
                 ForEach(PricePoolType.allCases) { t in
@@ -1167,13 +1802,37 @@ struct MainWindowView: View {
                 }
             }
 
-            if pool.wrappedValue.poolType != .disabled {
-                LabeledContent("当前取价池") {
-                    Text(pool.wrappedValue.label)
+            if currentPool.poolType != .disabled {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("一键预设（推荐 Base 跨链深度池 / QuoterV2 真实询价）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(primaryPresets, id: \.0) { title, presetConfig in
+                            Button(title) {
+                                pool.wrappedValue = presetConfig
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    if !secondaryPresets.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(secondaryPresets, id: \.0) { title, presetConfig in
+                                Button(title) {
+                                    pool.wrappedValue = presetConfig
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
                 }
 
-                LabeledContent(pool.wrappedValue.poolType == .uniswapV4 ? "当前 Pool ID" : "当前池合约") {
-                    Text(pool.wrappedValue.fullIdentifier)
+                LabeledContent("当前取价方式") {
+                    Text(currentPool.displayLabelWithQuoteHint(tokenSymbol: rewardSymbol))
+                }
+
+                LabeledContent(currentPool.poolType == .uniswapV4 ? "当前 Pool ID" : "当前合约地址") {
+                    Text(currentPool.fullIdentifier)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -1181,44 +1840,209 @@ struct MainWindowView: View {
                         .truncationMode(.middle)
                 }
 
-                HStack(spacing: 8) {
-                    ForEach(presets, id: \.0) { title, presetConfig in
-                        Button(title) {
-                            pool.wrappedValue = presetConfig
+                // Quoter / Router Swap Input Controls (Issue #6)
+                if currentPool.poolType.isQuoterMode {
+                    Picker("询价输入模式", selection: pool.quoteInputMode) {
+                        ForEach(PriceQuoteInputMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
                         }
-                        .controlSize(.small)
                     }
+
+                    if currentPool.quoteInputMode == .fixedAmount {
+                        HStack(spacing: 8) {
+                            Text("指定询价输入")
+                            TextField(
+                                "数量",
+                                text: Binding(
+                                    get: {
+                                        let v = pool.wrappedValue.quoteInputAmount
+                                        return v == floor(v) ? String(format: "%.0f", v) : String(v)
+                                    },
+                                    set: { raw in
+                                        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if let num = Double(cleaned), num > 0 {
+                                            pool.wrappedValue.quoteInputAmount = num
+                                        }
+                                    }
+                                ),
+                                prompt: Text("1")
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 82)
+                            .monospacedDigit()
+
+                            Text(rewardSymbol)
+                                .foregroundStyle(.secondary)
+
+                            Spacer()
+
+                            ForEach([1.0, 10.0, 100.0, 1000.0], id: \.self) { quickAmt in
+                                Button("\(Int(quickAmt))") {
+                                    pool.wrappedValue.quoteInputAmount = quickAmt
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+
+                    TextField("卖出代币地址 (tokenIn)", text: pool.tokenInAddress, prompt: Text("Base AERO: 0x9401..."))
+                        .font(.system(.caption, design: .monospaced))
+
+                    if currentPool.poolType == .slipstreamQuoter {
+                        TextField("买入稳定币地址 (tokenOut)", text: pool.tokenOutAddress, prompt: Text("Base USDC: 0x8335..."))
+                            .font(.system(.caption, design: .monospaced))
+
+                        HStack(spacing: 8) {
+                            Text("池子 TickSpacing")
+                            TextField(
+                                "tickSpacing",
+                                value: pool.quoterTickSpacing,
+                                format: .number
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 76)
+                            .monospacedDigit()
+                            Spacer()
+                            ForEach([100, 200, 2000], id: \.self) { ts in
+                                Button("\(ts)") {
+                                    pool.wrappedValue.quoterTickSpacing = ts
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+
+                // Cross-chain independent RPC toggle & endpoints (Issue #6)
+                Toggle("使用跨链独立 RPC 节点取价（例如主链 ETH，价格直连 Base）", isOn: Binding(
+                    get: { pool.wrappedValue.useIndependentRPC },
+                    set: { enabled in
+                        pool.wrappedValue.useIndependentRPC = enabled
+                        if enabled && (pool.wrappedValue.customRPCPool == nil || pool.wrappedValue.customRPCPool?.endpoints.isEmpty == true) {
+                            pool.wrappedValue.customRPCPool = .defaultBase()
+                        }
+                    }
+                ))
+
+                if currentPool.useIndependentRPC {
+                    let customPoolBinding = Binding<RPCPoolConfig>(
+                        get: { pool.wrappedValue.customRPCPool ?? .defaultBase() },
+                        set: { pool.wrappedValue.customRPCPool = $0 }
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("取价链独立 RPC 节点池")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Base 预设") {
+                                pool.wrappedValue.customRPCPool = .defaultBase()
+                            }
+                            .controlSize(.mini)
+                            Button("ETH 预设") {
+                                pool.wrappedValue.customRPCPool = .defaultEthereum()
+                            }
+                            .controlSize(.mini)
+                            Button {
+                                var p = pool.wrappedValue.customRPCPool ?? .defaultBase()
+                                p.endpoints.append(RPCEndpoint(label: "", url: "", enabled: true))
+                                pool.wrappedValue.customRPCPool = p
+                            } label: {
+                                Label("加节点", systemImage: "plus")
+                            }
+                            .controlSize(.mini)
+                        }
+
+                        ForEach(customPoolBinding.endpoints) { $ep in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Toggle("", isOn: $ep.enabled)
+                                        .labelsHidden()
+                                        .toggleStyle(.checkbox)
+                                    TextField("名称", text: $ep.label, prompt: Text("Base RPC"))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 108)
+                                    TextField("URL", text: $ep.url, prompt: Text("https://..."))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Button {
+                                        vm.probeSingle(ep, multicall3: currentPool.customMulticall3Address, controller: controller)
+                                    } label: {
+                                        if vm.testingEndpointIDs.contains(ep.id) {
+                                            ProgressView().controlSize(.small).scaleEffect(0.65)
+                                        } else {
+                                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                                .font(.system(size: 10.5))
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(vm.testingEndpointIDs.contains(ep.id) || ep.url.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                                    Button {
+                                        if var p = pool.wrappedValue.customRPCPool, p.endpoints.count > 1 {
+                                            p.endpoints.removeAll { $0.id == ep.id }
+                                            pool.wrappedValue.customRPCPool = p
+                                        }
+                                    } label: {
+                                        Image(systemName: "minus.circle")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.secondary)
+                                    .disabled((pool.wrappedValue.customRPCPool?.endpoints.count ?? 1) <= 1)
+                                }
+                                if let res = vm.probeResults[ep.id] {
+                                    Text(res.message)
+                                        .font(.system(size: 10.5).monospacedDigit())
+                                        .foregroundStyle(res.success ? Color.secondary : Color.red)
+                                        .padding(.leading, 22)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
                 }
 
                 TextField("池子备注名称", text: pool.label)
 
-                if pool.wrappedValue.poolType == .uniswapV4 {
+                if currentPool.poolType == .uniswapV4 {
                     TextField("Uniswap V4 StateView 合约", text: pool.poolOrStateViewAddress)
                         .font(.system(.caption, design: .monospaced))
                     TextField("Uniswap V4 Pool ID (bytes32)", text: pool.v4PoolID)
                         .font(.system(.caption, design: .monospaced))
                 } else {
-                    TextField("链上池合约地址 (0x...)", text: pool.poolOrStateViewAddress)
-                        .font(.system(.caption, design: .monospaced))
+                    TextField(
+                        currentPool.poolType == .slipstreamQuoter ? "QuoterV2 合约地址 (0x...)" : "链上池合约地址 (0x...)",
+                        text: pool.poolOrStateViewAddress
+                    )
+                    .font(.system(.caption, design: .monospaced))
                 }
 
                 HStack {
                     TextField("计价稳定币", text: pool.quoteSymbol)
                         .frame(maxWidth: 140)
                     Spacer()
-                    Toggle("目标代币为 token0", isOn: pool.baseIsToken0)
+                    if !currentPool.poolType.isQuoterMode {
+                        Toggle("目标代币为 token0", isOn: pool.baseIsToken0)
+                    }
                 }
 
                 HStack {
-                    Stepper("目标精度: \(pool.wrappedValue.baseDecimals)", value: pool.baseDecimals, in: 0...18)
+                    Stepper("目标精度: \(currentPool.baseDecimals)", value: pool.baseDecimals, in: 0...18)
                     Spacer()
-                    Stepper("稳定币精度: \(pool.wrappedValue.quoteDecimals)", value: pool.quoteDecimals, in: 0...18)
+                    Stepper("稳定币精度: \(currentPool.quoteDecimals)", value: pool.quoteDecimals, in: 0...18)
                 }
             }
         } header: {
-            Text("链上价格来源池（USDC / USDT · 零外部联网）")
+            Text("链上价格来源池与跨链询价（USDC / USDT · 零外部 API）")
         } footer: {
-            Text("通过当前 RPC 节点 + Multicall3 直接读取链上池子价格，不请求任何外部价格接口。")
+            Text("支持同链现货读取，也支持跨链直连 Base Aerodrome 深度池或 QuoterV2 模拟真实 Swap（默认指定 1 AERO 单价，也可切换按当前待领余额计算真实滑点价），100% 纯链上零外部联网。")
                 .font(.caption2)
         }
     }

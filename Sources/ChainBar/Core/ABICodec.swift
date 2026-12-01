@@ -56,6 +56,8 @@ enum ABICodec {
     static let selSlot0 = "3850c7bd"                      // slot0()
     static let selV4GetSlot0 = "c815641c"                 // getSlot0(bytes32) on Uniswap V4 StateView
     static let selGetReserves = "0902f1ac"                // getReserves() on V2 pairs
+    static let selSlipstreamQuoteExactInputSingle = "9e7defe6" // quoteExactInputSingle((address,address,uint256,int24,uint160))
+    static let selAeroV2GetAmountOut = "f140a35a"         // getAmountOut(uint256,address) on Aerodrome V2 Pair
     static let selStakedLength = "ae775c32"               // stakedLength(address)
     static let selStakedValues = "4b937763"               // stakedValues(address)
     static let selEarnedAddress = "008cc262"              // earned(address)
@@ -106,6 +108,33 @@ enum ABICodec {
     static func encodeUInt64Word(_ value: UInt64) -> String {
         let hex = String(value, radix: 16)
         return String(repeating: "0", count: max(0, 64 - hex.count)) + hex
+    }
+
+    static func encodeInt24Word(_ value: Int) -> String {
+        if value >= 0 {
+            return encodeUInt64Word(UInt64(value))
+        }
+        let bits = UInt64(bitPattern: Int64(value))
+        let hex = String(bits, radix: 16)
+        return String(repeating: "f", count: max(0, 64 - hex.count)) + hex
+    }
+
+    /// Encode a human decimal token amount (e.g. `1.0`, `25.5`, `1234.5678`) scaled by `10^decimals` into a 32-byte uint256 word without UInt64 overflow.
+    static func encodeScaledAmountWord(_ amount: Double, decimals: Int) throws -> String {
+        guard amount.isFinite, amount > 0 else {
+            return encodeUInt64Word(0)
+        }
+        let safeDecimals = max(0, min(30, decimals))
+        let fracDigits = min(safeDecimals, 8)
+        let formatted = String(format: "%.\(fracDigits)f", amount)
+        let parts = formatted.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let intPart = parts.first.map(String.init) ?? "0"
+        let fracPart = parts.count > 1 ? String(parts[1]) : ""
+        let trailingZeros = String(repeating: "0", count: max(0, safeDecimals - fracPart.count))
+        let rawDigits = intPart + fracPart + trailingZeros
+        let trimmed = String(rawDigits.drop(while: { $0 == "0" }))
+        let decimalInteger = trimmed.isEmpty ? "0" : trimmed
+        return try encodeDecimalUInt256Word(decimalInteger)
     }
 
     static func encodeDecimalUInt256Word(_ decimalString: String) throws -> String {
@@ -369,8 +398,8 @@ enum ABICodec {
 
     // MARK: - On-Chain Pool Price Helpers
 
-    /// Build the Multicall3 sub-call for an on-chain price pool (V4 / V3-CL / V2)
-    static func pricePoolCall(for pool: OnChainPricePoolConfig) -> Multicall3Call? {
+    /// Build the Multicall3 sub-call for an on-chain price pool (V4 / V3-CL / V2 / Slipstream QuoterV2 / Aerodrome V2 Quote)
+    static func pricePoolCall(for pool: OnChainPricePoolConfig, actualBalance: Double? = nil) -> Multicall3Call? {
         switch pool.poolType {
         case .disabled:
             return nil
@@ -384,11 +413,34 @@ enum ABICodec {
         case .uniswapV2:
             guard let poolAddr = try? normalizeAddress(pool.poolOrStateViewAddress) else { return nil }
             return Multicall3Call(target: poolAddr, allowFailure: true, callData: encodeCall(selector: selGetReserves))
+        case .slipstreamQuoter:
+            let amtIn = pool.effectiveInputAmount(forActualBalance: actualBalance)
+            guard let quoterAddr = try? normalizeAddress(pool.poolOrStateViewAddress),
+                  let tokenInWord = try? encodeAddressWord(pool.tokenInAddress),
+                  let tokenOutWord = try? encodeAddressWord(pool.tokenOutAddress),
+                  let amountInWord = try? encodeScaledAmountWord(amtIn, decimals: pool.baseDecimals) else { return nil }
+            let tsWord = encodeInt24Word(pool.quoterTickSpacing)
+            let sqrtLimitWord = encodeUInt64Word(0)
+            let data = encodeCall(
+                selector: selSlipstreamQuoteExactInputSingle,
+                words: [tokenInWord, tokenOutWord, amountInWord, tsWord, sqrtLimitWord]
+            )
+            return Multicall3Call(target: quoterAddr, allowFailure: true, callData: data)
+        case .aerodromeV2Quote:
+            let amtIn = pool.effectiveInputAmount(forActualBalance: actualBalance)
+            guard let poolAddr = try? normalizeAddress(pool.poolOrStateViewAddress),
+                  let amountInWord = try? encodeScaledAmountWord(amtIn, decimals: pool.baseDecimals),
+                  let tokenInWord = try? encodeAddressWord(pool.tokenInAddress) else { return nil }
+            let data = encodeCall(
+                selector: selAeroV2GetAmountOut,
+                words: [amountInWord, tokenInWord]
+            )
+            return Multicall3Call(target: poolAddr, allowFailure: true, callData: data)
         }
     }
 
-    /// Decode base-in-quote USD price from the returned hex of `pricePoolCall(for:)`
-    static func decodePricePoolUSD(hexResult: String?, pool: OnChainPricePoolConfig) -> Double? {
+    /// Decode base-in-quote USD unit price from the returned hex of `pricePoolCall(for:actualBalance:)`
+    static func decodePricePoolUSD(hexResult: String?, pool: OnChainPricePoolConfig, actualBalance: Double? = nil) -> Double? {
         guard let hexResult, let w = try? words(from: hexResult), !w.isEmpty else { return nil }
         switch pool.poolType {
         case .disabled:
@@ -424,6 +476,12 @@ enum ABICodec {
                 let price = quoteAmt / baseAmt
                 return price.isFinite && price > 0 ? price : nil
             }
+        case .slipstreamQuoter, .aerodromeV2Quote:
+            let amountOutQuote = decodeUInt256ToDouble(word: w[0]) / pow(10.0, Double(pool.quoteDecimals))
+            let inputBase = pool.effectiveInputAmount(forActualBalance: actualBalance)
+            guard inputBase > 0, amountOutQuote > 0 else { return nil }
+            let unitPrice = amountOutQuote / inputBase
+            return unitPrice.isFinite && unitPrice > 0 ? unitPrice : nil
         }
     }
 }

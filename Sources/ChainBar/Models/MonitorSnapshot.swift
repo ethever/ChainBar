@@ -9,9 +9,45 @@ enum FreshnessLevel: Equatable, Sendable {
     case critical
 }
 
-struct AeroPositionDetail: Identifiable, Equatable, Sendable {
-    var id: String { "\(gaugeAddress.lowercased())-\(tokenID)" }
+struct ChainSourceHead: Identifiable, Equatable, Sendable {
+    let sourceID: UUID
+    let label: String
+    let chainID: UInt64
+    let blockNumber: UInt64
+    let blockTimestamp: TimeInterval
+    let usedMulticall3: Bool
+    let usedRPCURL: String
+    let usedRPCLabel: String
+    let latencyMs: Int
 
+    var id: UUID { sourceID }
+
+    func blockAgeSeconds(at now: Date = Date()) -> Int {
+        guard blockTimestamp > 0 else { return 0 }
+        return max(0, Int(now.timeIntervalSince1970 - blockTimestamp))
+    }
+}
+
+struct DiscoveredStakedPosition: Identifiable, Equatable, Sendable {
+    let tokenID: String
+    let chainLabel: String
+    let poolAddress: String
+    let gaugeAddress: String
+    let token0Symbol: String
+    let token1Symbol: String
+    let tickSpacing: Int
+    let inRange: Bool
+    let liquidityUSD: Double?
+    let earnedReward: Double
+
+    var id: String { "\(gaugeAddress.lowercased())-\(tokenID)" }
+}
+
+struct AeroPositionDetail: Identifiable, Equatable, Sendable {
+    var id: String { "\(chainID)-\(gaugeAddress.lowercased())-\(tokenID)" }
+
+    let chainID: UInt64
+    let chainLabel: String
     let tokenID: String
     let poolAddress: String
     let gaugeAddress: String
@@ -34,6 +70,52 @@ struct AeroPositionDetail: Identifiable, Equatable, Sendable {
 
     let earnedReward: Double
     let deferredReward: Double
+
+    init(
+        chainID: UInt64 = 1,
+        chainLabel: String = "ETH",
+        tokenID: String,
+        poolAddress: String,
+        gaugeAddress: String,
+        token0Symbol: String,
+        token1Symbol: String,
+        tickSpacing: Int,
+        tickLower: Int,
+        tickUpper: Int,
+        currentTick: Int,
+        inRange: Bool,
+        amount0: Double,
+        amount1: Double,
+        liquidityUSD: Double?,
+        priceUnitLabel: String,
+        currentPrice: Double,
+        rangeMinPrice: Double,
+        rangeMaxPrice: Double,
+        earnedReward: Double,
+        deferredReward: Double
+    ) {
+        self.chainID = chainID
+        self.chainLabel = chainLabel
+        self.tokenID = tokenID
+        self.poolAddress = poolAddress
+        self.gaugeAddress = gaugeAddress
+        self.token0Symbol = token0Symbol
+        self.token1Symbol = token1Symbol
+        self.tickSpacing = tickSpacing
+        self.tickLower = tickLower
+        self.tickUpper = tickUpper
+        self.currentTick = currentTick
+        self.inRange = inRange
+        self.amount0 = amount0
+        self.amount1 = amount1
+        self.liquidityUSD = liquidityUSD
+        self.priceUnitLabel = priceUnitLabel
+        self.currentPrice = currentPrice
+        self.rangeMinPrice = rangeMinPrice
+        self.rangeMaxPrice = rangeMaxPrice
+        self.earnedReward = earnedReward
+        self.deferredReward = deferredReward
+    }
 }
 
 struct KeyMetric: Identifiable, Equatable, Sendable {
@@ -74,7 +156,62 @@ struct MonitorSnapshot: Equatable, Sendable {
 
     let metrics: [KeyMetric]
     let aeroPositions: [AeroPositionDetail]
+    let chainHeads: [ChainSourceHead]
     let note: String?
+
+    init(
+        monitorID: UUID,
+        fetchedAt: Date,
+        blockNumber: UInt64,
+        blockTimestamp: TimeInterval,
+        chainID: UInt64,
+        usedMulticall3: Bool,
+        usedRPCURL: String,
+        usedRPCLabel: String,
+        latencyMs: Int,
+        rawPrimaryAmount: Double?,
+        rawPrimarySymbol: String?,
+        rawUSDValue: Double?,
+        rawDailyAmount: Double?,
+        statusBarText: String,
+        statusBarBadgeWarning: Bool,
+        heroTitle: String,
+        heroPrimaryValue: String,
+        heroSecondaryValue: String?,
+        dailyRateText: String?,
+        estimatedAPRPercent: Double?,
+        priceSourceSummary: String?,
+        metrics: [KeyMetric],
+        aeroPositions: [AeroPositionDetail],
+        chainHeads: [ChainSourceHead] = [],
+        note: String?
+    ) {
+        self.monitorID = monitorID
+        self.fetchedAt = fetchedAt
+        self.blockNumber = blockNumber
+        self.blockTimestamp = blockTimestamp
+        self.chainID = chainID
+        self.usedMulticall3 = usedMulticall3
+        self.usedRPCURL = usedRPCURL
+        self.usedRPCLabel = usedRPCLabel
+        self.latencyMs = latencyMs
+        self.rawPrimaryAmount = rawPrimaryAmount
+        self.rawPrimarySymbol = rawPrimarySymbol
+        self.rawUSDValue = rawUSDValue
+        self.rawDailyAmount = rawDailyAmount
+        self.statusBarText = statusBarText
+        self.statusBarBadgeWarning = statusBarBadgeWarning
+        self.heroTitle = heroTitle
+        self.heroPrimaryValue = heroPrimaryValue
+        self.heroSecondaryValue = heroSecondaryValue
+        self.dailyRateText = dailyRateText
+        self.estimatedAPRPercent = estimatedAPRPercent
+        self.priceSourceSummary = priceSourceSummary
+        self.metrics = metrics
+        self.aeroPositions = aeroPositions
+        self.chainHeads = chainHeads
+        self.note = note
+    }
 
     func formattedStatusBarText(using options: StatusBarDisplayOptions) -> String {
         options.format(

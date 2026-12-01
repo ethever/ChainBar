@@ -46,8 +46,8 @@ enum ScreenshotRenderer {
         )
         let framedPopover = frameMenuBarPopover(
             popoverRep: popoverRep,
-            topLine: "22.5910",
-            bottomLine: "$8.26"
+            topLine: "31.42",
+            bottomLine: "$12.58"
         )
         writePNG(framedPopover, to: outDir.appendingPathComponent("popover.png"))
 
@@ -60,8 +60,8 @@ enum ScreenshotRenderer {
         )
         let dashRep = captureSwiftUIView(
             dashView,
-            fixedWidth: 860,
-            fixedHeight: 735,
+            fixedWidth: 880,
+            fixedHeight: 848,
             appearance: lightAppearance,
             includeWindowToolbarChrome: true
         )
@@ -101,7 +101,7 @@ enum ScreenshotRenderer {
         let appearanceRep = captureSwiftUIView(
             appearanceView,
             fixedWidth: 880,
-            fixedHeight: 720,
+            fixedHeight: 740,
             appearance: lightAppearance,
             includeWindowToolbarChrome: true,
             scrollOffsetY: 165
@@ -118,10 +118,10 @@ enum ScreenshotRenderer {
         let rpcPoolRep = captureSwiftUIView(
             rpcPoolView,
             fixedWidth: 880,
-            fixedHeight: 720,
+            fixedHeight: 740,
             appearance: lightAppearance,
             includeWindowToolbarChrome: true,
-            scrollOffsetY: 960
+            scrollOffsetY: 1005
         )
         let framedRPCPool = frameDesktopWindow(windowRep: rpcPoolRep, title: "ChainBar — 多 RPC 节点池")
         writePNG(framedRPCPool, to: outDir.appendingPathComponent("rpc-pool.png"))
@@ -138,16 +138,23 @@ enum ScreenshotRenderer {
         let endpoints = [ep1, ep2, ep3]
 
         let aeroID = UUID()
-        var aeroDisplay = StatusBarDisplayOptions.presetStackedCompact()
-        aeroDisplay.tokenDecimals = 4
+        var aeroDisplay = StatusBarDisplayOptions.presetStackedHeroTop()
+        aeroDisplay.iconMode = .always
+        aeroDisplay.iconStyle = .catFill
+        aeroDisplay.tokenDecimals = 2
         aeroDisplay.usdDecimals = 2
         aeroDisplay.showDollarSign = true
         aeroDisplay.showAddressInPopover = false
         aeroDisplay.showPositionID = false
 
+        let baseSource = AeroChainSource.presetBaseAerodrome()
+        var aeroOpts = AeroTemplateOptions()
+        aeroOpts.pricePool = .baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1.0, crossChain: true)
+        aeroOpts.extraSources = [baseSource]
+
         let aeroMonitor = MonitorItemConfig(
             id: aeroID,
-            name: "Aero 收益 (Ethereum)",
+            name: "Aero 收益 (ETH + Base)",
             kind: .aeroRewards,
             rpcPool: RPCPoolConfig(
                 endpoints: endpoints,
@@ -160,7 +167,7 @@ enum ScreenshotRenderer {
             accountAddress: "0x1234567890abcdef1234567890abcdef12345678",
             refreshIntervalSeconds: 15,
             statusBarDisplay: aeroDisplay,
-            aeroOptions: AeroTemplateOptions(),
+            aeroOptions: aeroOpts,
             tokenBalanceOptions: TokenBalanceOptions(),
             customCallOptions: CustomCallOptions()
         )
@@ -183,7 +190,9 @@ enum ScreenshotRenderer {
 
         let controller = AppController(config: cfg)
         let now = Date()
-        let pos = AeroPositionDetail(
+        let posETH = AeroPositionDetail(
+            chainID: 1,
+            chainLabel: "ETH",
             tokenID: "10240",
             poolAddress: "0xd661623947EF2Ead12D577b47021C167d163B0c5",
             gaugeAddress: "0x9De929252c9017FE8A4Cd5986475a658aD87Ce33",
@@ -201,9 +210,58 @@ enum ScreenshotRenderer {
             currentPrice: 1650.48,
             rangeMinPrice: 1490.75,
             rangeMaxPrice: 3062.54,
-            earnedReward: 22.591,
+            earnedReward: 22.59,
             deferredReward: 0
         )
+
+        let posBase = AeroPositionDetail(
+            chainID: 8453,
+            chainLabel: "Base",
+            tokenID: "20488",
+            poolAddress: "0xa4FDd479eda160671636e2eCF8f993Cbf86258a8",
+            gaugeAddress: "0x4F09bAb2f0E15e2A078A227FE1537665F55b8360",
+            token0Symbol: "USDC",
+            token1Symbol: "AERO",
+            tickSpacing: 100,
+            tickLower: -288400,
+            tickUpper: -282200,
+            currentTick: -285300,
+            inRange: true,
+            amount0: 780.0,
+            amount1: 1945.0,
+            liquidityUSD: 1560.0,
+            priceUnitLabel: "USDC/AERO",
+            currentPrice: 0.4005,
+            rangeMinPrice: 0.3120,
+            rangeMaxPrice: 0.5680,
+            earnedReward: 8.83,
+            deferredReward: 0
+        )
+
+        let heads = [
+            ChainSourceHead(
+                sourceID: aeroID,
+                label: "ETH",
+                chainID: 1,
+                blockNumber: 26513816,
+                blockTimestamp: now.timeIntervalSince1970 - 6,
+                usedMulticall3: true,
+                usedRPCURL: ep1.url,
+                usedRPCLabel: ep1.displayLabel,
+                latencyMs: 5
+            ),
+            ChainSourceHead(
+                sourceID: baseSource.id,
+                label: "Base",
+                chainID: 8453,
+                blockNumber: 38129402,
+                blockTimestamp: now.timeIntervalSince1970 - 2,
+                usedMulticall3: true,
+                usedRPCURL: "https://base-rpc.publicnode.com",
+                usedRPCLabel: "Base PublicNode",
+                latencyMs: 42
+            )
+        ]
 
         let snap = MonitorSnapshot(
             monitorID: aeroID,
@@ -214,25 +272,26 @@ enum ScreenshotRenderer {
             usedMulticall3: true,
             usedRPCURL: ep1.url,
             usedRPCLabel: ep1.displayLabel,
-            latencyMs: 5,
-            rawPrimaryAmount: 22.591,
+            latencyMs: 44,
+            rawPrimaryAmount: 31.42,
             rawPrimarySymbol: "AERO",
-            rawUSDValue: 8.26,
-            rawDailyAmount: 6.13,
-            statusBarText: "22.59 AERO · $8.26",
+            rawUSDValue: 12.58,
+            rawDailyAmount: 8.95,
+            statusBarText: "31.42 AERO · $12.58",
             statusBarBadgeWarning: false,
             heroTitle: "待领 AERO 奖励",
-            heroPrimaryValue: "22.591 AERO",
-            heroSecondaryValue: "≈ $8.26",
-            dailyRateText: "+6.13 AERO/天 · ~$2.24/天",
-            estimatedAPRPercent: 21.4,
-            priceSourceSummary: "Uniswap V4 · xAERO / USDC (0x0928…58a0)",
+            heroPrimaryValue: "31.42 AERO",
+            heroSecondaryValue: "≈ $12.58",
+            dailyRateText: "+8.95 AERO/天 · ~$3.58/天",
+            estimatedAPRPercent: 24.3,
+            priceSourceSummary: "Base QuoterV2 · AERO / USDC · 询价 1 AERO (0x254c…15b0)",
             metrics: [
-                KeyMetric(label: "质押流动性", value: "$3,825", secondary: "1 个仓位"),
-                KeyMetric(label: "AERO 链上价", value: "$0.3656 (USDC)", secondary: "Uniswap V4 · xAERO / USDC"),
-                KeyMetric(label: "实时估算 APR", value: "21.4%", secondary: "近 10 分钟链上产出")
+                KeyMetric(label: "质押流动性", value: "$5,385", secondary: "2 个仓位 · 2 条链"),
+                KeyMetric(label: "AERO 链上价", value: "$0.4005 (USDC)", secondary: "Base QuoterV2 · 询价 1 AERO"),
+                KeyMetric(label: "实时估算 APR", value: "24.3%", secondary: "近 10 分钟链上产出")
             ],
-            aeroPositions: [pos],
+            aeroPositions: [posETH, posBase],
+            chainHeads: heads,
             note: nil
         )
 
@@ -379,8 +438,8 @@ enum ScreenshotRenderer {
             ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.08))
             ctx.fill(CGRect(x: 0, y: h - menuBarH, width: w, height: 0.5))
 
-            // Compact 2-row stacked ChainBar status item pill centered above popover
-            let pillW: CGFloat = 68
+            // Compact top-large 2-row stacked ChainBar status item pill (with cat.fill symbol) centered above popover
+            let pillW: CGFloat = 78
             let pillH: CGFloat = 24
             let pillX = (w - pillW) / 2.0
             let pillY = h - menuBarH + (menuBarH - pillH) / 2.0
@@ -390,19 +449,32 @@ enum ScreenshotRenderer {
             ctx.setFillColor(CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.11))
             ctx.fillPath()
 
-            let stackedFont = NSFont.monospacedDigitSystemFont(ofSize: 9.2, weight: .medium)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: stackedFont,
-                .foregroundColor: NSColor(calibratedWhite: 0.10, alpha: 1.0),
-                .kern: -0.2
-            ]
-            let topAttr = NSAttributedString(string: topLine, attributes: attrs)
-            let botAttr = NSAttributedString(string: bottomLine, attributes: attrs)
+            if let catImg = NSImage(systemSymbolName: "cat.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium))?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [NSColor(calibratedWhite: 0.10, alpha: 1.0)])) {
+                let sz = catImg.size
+                let drawH = min(13.0, sz.height > 0 ? sz.height : 12.0)
+                let drawW = sz.height > 0 ? (sz.width / sz.height) * drawH : 12.0
+                catImg.draw(in: NSRect(x: pillRect.minX + 8, y: pillY + (pillH - drawH) / 2.0, width: drawW, height: drawH))
+            }
+
+            let topFont = NSFont.monospacedDigitSystemFont(ofSize: 11.2, weight: .semibold)
+            let botFont = NSFont.monospacedDigitSystemFont(ofSize: 8.0, weight: .regular)
+            let topAttr = NSAttributedString(string: topLine, attributes: [
+                .font: topFont,
+                .foregroundColor: NSColor(calibratedWhite: 0.08, alpha: 1.0),
+                .kern: -0.1
+            ])
+            let botAttr = NSAttributedString(string: bottomLine, attributes: [
+                .font: botFont,
+                .foregroundColor: NSColor(calibratedWhite: 0.12, alpha: 0.62),
+                .kern: -0.1
+            ])
             let topSz = topAttr.size()
             let botSz = botAttr.size()
             let rightEdge = pillRect.maxX - 9
-            topAttr.draw(at: NSPoint(x: rightEdge - topSz.width, y: pillY + 11.4))
-            botAttr.draw(at: NSPoint(x: rightEdge - botSz.width, y: pillY + 1.4))
+            topAttr.draw(at: NSPoint(x: rightEdge - topSz.width, y: pillY + 9.4))
+            botAttr.draw(at: NSPoint(x: rightEdge - botSz.width, y: pillY + 1.8))
 
             // Subtle mock right-side macOS clock for realism
             let timeStr = NSAttributedString(

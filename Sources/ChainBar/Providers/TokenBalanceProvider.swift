@@ -27,8 +27,12 @@ struct TokenBalanceProvider: MonitorProvider {
             calls.append(Multicall3Call(target: tokenAddr, callData: ABICodec.encodeCall(selector: ABICodec.selSymbol)))
         }
 
+        let canPiggybackPrice = opts.pricePool.poolType != .disabled
+            && !opts.pricePool.useIndependentRPC
+            && (!opts.pricePool.poolType.isQuoterMode || opts.pricePool.quoteInputMode == .fixedAmount)
+
         let priceCallIndex: Int?
-        if let pCall = ABICodec.pricePoolCall(for: opts.pricePool) {
+        if canPiggybackPrice, let pCall = ABICodec.pricePoolCall(for: opts.pricePool) {
             priceCallIndex = calls.count
             calls.append(pCall)
         } else {
@@ -67,7 +71,29 @@ struct TokenBalanceProvider: MonitorProvider {
             amount = try ABICodec.decodeUInt256Scaled(hexResult: balHex, decimals: dec)
         }
 
-        let usdPrice = priceCallIndex.flatMap { ABICodec.decodePricePoolUSD(hexResult: res[$0], pool: opts.pricePool) }
+        let usdPrice: Double?
+        if let priceCallIndex {
+            usdPrice = ABICodec.decodePricePoolUSD(hexResult: res[priceCallIndex], pool: opts.pricePool, actualBalance: amount)
+        } else if opts.pricePool.poolType != .disabled,
+                  let pCall = ABICodec.pricePoolCall(for: opts.pricePool, actualBalance: amount) {
+            var targetPool = opts.pricePool.useIndependentRPC ? (opts.pricePool.customRPCPool ?? .defaultBase()) : config.rpcPool
+            targetPool.requireMonotonicBlock = false
+            let priceMC3 = opts.pricePool.useIndependentRPC ? opts.pricePool.customMulticall3Address : mc3
+            if let pOutcome = try? await RPCPoolClient.shared.executeMulticallWithHead(
+                pool: targetPool,
+                multicall3Address: priceMC3,
+                calls: [pCall],
+                blockTag: "latest",
+                minBlockNumber: 0,
+                expectedChainID: nil
+            ), let hex = pOutcome.results.first ?? nil {
+                usdPrice = ABICodec.decodePricePoolUSD(hexResult: hex, pool: opts.pricePool, actualBalance: amount)
+            } else {
+                usdPrice = nil
+            }
+        } else {
+            usdPrice = nil
+        }
         let totalUSD = usdPrice.map { amount * $0 }
 
         let statusText = config.statusBarDisplay.format(
@@ -76,6 +102,7 @@ struct TokenBalanceProvider: MonitorProvider {
             usd: totalUSD
         )
 
+        let priceLabel = opts.pricePool.displayLabelWithQuoteHint(actualBalance: amount, tokenSymbol: symbol)
         var metrics: [KeyMetric] = [
             KeyMetric(label: "链 ID", value: "\(head.chainID)", secondary: nil),
             KeyMetric(label: "查询地址", value: NumberFormatterUtil.shortAddress(account), secondary: nil)
@@ -84,13 +111,13 @@ struct TokenBalanceProvider: MonitorProvider {
             metrics.append(KeyMetric(
                 label: "\(symbol) 链上价",
                 value: "\(NumberFormatterUtil.formatUSD(usdPrice)) (\(opts.pricePool.quoteSymbol))",
-                secondary: opts.pricePool.label
+                secondary: priceLabel
             ))
         }
 
         let priceSummary = opts.pricePool.poolType == .disabled
             ? nil
-            : "\(opts.pricePool.label) (\(opts.pricePool.shortIdentifier))"
+            : "\(priceLabel) (\(opts.pricePool.shortIdentifier))"
 
         return MonitorSnapshot(
             monitorID: config.id,

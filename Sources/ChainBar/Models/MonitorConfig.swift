@@ -218,12 +218,27 @@ enum AeroNetworkPreset: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var shortBadge: String {
+        switch self {
+        case .ethereumMainnet: return "ETH"
+        case .baseMainnet: return "Base"
+        case .custom: return "EVM"
+        }
+    }
+
+    var defaultRPCPool: RPCPoolConfig {
+        switch self {
+        case .ethereumMainnet, .custom: return .defaultEthereum()
+        case .baseMainnet: return .defaultBase()
+        }
+    }
+
     var defaultPricePool: OnChainPricePoolConfig {
         switch self {
         case .ethereumMainnet, .custom:
             return .ethereumUniswapV4xAeroUSDC()
         case .baseMainnet:
-            return .baseAerodromeAeroUSDC()
+            return .baseAerodromeSlipstreamQuoterAeroUSDC(crossChain: false)
         }
     }
 }
@@ -232,6 +247,8 @@ enum PricePoolType: String, Codable, CaseIterable, Identifiable, Sendable {
     case uniswapV4 = "uniswap_v4"
     case uniswapV3OrCL = "uniswap_v3_cl"
     case uniswapV2 = "uniswap_v2"
+    case slipstreamQuoter = "slipstream_quoter"
+    case aerodromeV2Quote = "aerodrome_v2_quote"
     case disabled = "disabled"
 
     var id: String { rawValue }
@@ -241,7 +258,34 @@ enum PricePoolType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .uniswapV4: return "Uniswap V4 池 (StateView.getSlot0)"
         case .uniswapV3OrCL: return "Uniswap V3 / Aero CL 池 (slot0)"
         case .uniswapV2: return "Uniswap V2 / Aero V2 池 (getReserves)"
+        case .slipstreamQuoter: return "Aerodrome Slipstream QuoterV2 (真实 Swap 询价)"
+        case .aerodromeV2Quote: return "Aerodrome V2 Pool (getAmountOut 询价)"
         case .disabled: return "关闭美元计价（仅显示代币数量）"
+        }
+    }
+
+    var isQuoterMode: Bool {
+        self == .slipstreamQuoter || self == .aerodromeV2Quote
+    }
+}
+
+enum PriceQuoteInputMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case fixedAmount = "fixed_amount"
+    case actualBalance = "actual_balance"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .fixedAmount: return "指定输入数量（如 1 AERO 单价）"
+        case .actualBalance: return "按当前待领余额（真实卖出 N 枚滑点价）"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .fixedAmount: return "固定输入"
+        case .actualBalance: return "当前余额"
         }
     }
 }
@@ -255,6 +299,80 @@ struct OnChainPricePoolConfig: Codable, Equatable, Sendable {
     var baseIsToken0: Bool
     var baseDecimals: Int
     var quoteDecimals: Int
+
+    /// 跨链独立节点取价（例如主监控在 Ethereum，但直连 Base 深度池读取 AERO 真实价格）
+    var useIndependentRPC: Bool = false
+    var customRPCPool: RPCPoolConfig? = nil
+    var customMulticall3Address: String = MonitorItemConfig.canonicalMulticall3
+
+    /// Quoter / Router 真实 Swap 模拟询价参数
+    var quoteInputMode: PriceQuoteInputMode = .fixedAmount
+    var quoteInputAmount: Double = 1.0
+    var tokenInAddress: String = ""
+    var tokenOutAddress: String = ""
+    var quoterTickSpacing: Int = 100
+
+    init(
+        poolType: PricePoolType,
+        label: String,
+        poolOrStateViewAddress: String,
+        v4PoolID: String,
+        quoteSymbol: String,
+        baseIsToken0: Bool,
+        baseDecimals: Int,
+        quoteDecimals: Int,
+        useIndependentRPC: Bool = false,
+        customRPCPool: RPCPoolConfig? = nil,
+        customMulticall3Address: String = MonitorItemConfig.canonicalMulticall3,
+        quoteInputMode: PriceQuoteInputMode = .fixedAmount,
+        quoteInputAmount: Double = 1.0,
+        tokenInAddress: String = "",
+        tokenOutAddress: String = "",
+        quoterTickSpacing: Int = 100
+    ) {
+        self.poolType = poolType
+        self.label = label
+        self.poolOrStateViewAddress = poolOrStateViewAddress
+        self.v4PoolID = v4PoolID
+        self.quoteSymbol = quoteSymbol
+        self.baseIsToken0 = baseIsToken0
+        self.baseDecimals = baseDecimals
+        self.quoteDecimals = quoteDecimals
+        self.useIndependentRPC = useIndependentRPC
+        self.customRPCPool = customRPCPool
+        self.customMulticall3Address = customMulticall3Address
+        self.quoteInputMode = quoteInputMode
+        self.quoteInputAmount = quoteInputAmount
+        self.tokenInAddress = tokenInAddress
+        self.tokenOutAddress = tokenOutAddress
+        self.quoterTickSpacing = quoterTickSpacing
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        poolType = try c.decodeIfPresent(PricePoolType.self, forKey: .poolType) ?? .uniswapV4
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        poolOrStateViewAddress = try c.decodeIfPresent(String.self, forKey: .poolOrStateViewAddress) ?? ""
+        v4PoolID = try c.decodeIfPresent(String.self, forKey: .v4PoolID) ?? ""
+        quoteSymbol = try c.decodeIfPresent(String.self, forKey: .quoteSymbol) ?? "USDC"
+        baseIsToken0 = try c.decodeIfPresent(Bool.self, forKey: .baseIsToken0) ?? true
+        baseDecimals = try c.decodeIfPresent(Int.self, forKey: .baseDecimals) ?? 18
+        quoteDecimals = try c.decodeIfPresent(Int.self, forKey: .quoteDecimals) ?? 6
+        useIndependentRPC = try c.decodeIfPresent(Bool.self, forKey: .useIndependentRPC) ?? false
+        customRPCPool = try c.decodeIfPresent(RPCPoolConfig.self, forKey: .customRPCPool)
+        customMulticall3Address = try c.decodeIfPresent(String.self, forKey: .customMulticall3Address) ?? MonitorItemConfig.canonicalMulticall3
+        quoteInputMode = try c.decodeIfPresent(PriceQuoteInputMode.self, forKey: .quoteInputMode) ?? .fixedAmount
+        quoteInputAmount = try c.decodeIfPresent(Double.self, forKey: .quoteInputAmount) ?? 1.0
+        tokenInAddress = try c.decodeIfPresent(String.self, forKey: .tokenInAddress) ?? ""
+        tokenOutAddress = try c.decodeIfPresent(String.self, forKey: .tokenOutAddress) ?? ""
+        quoterTickSpacing = try c.decodeIfPresent(Int.self, forKey: .quoterTickSpacing) ?? 100
+    }
+
+    static let baseAeroAddress = "0x940181a94A35A4569E4529A3CDfB74e38FD98631"
+    static let baseUSDCAddress = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+    static let baseSlipstreamQuoterV2 = "0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0"
+    static let baseAerodromeCLAeroUSDC100 = "0xa4FDd479eda160671636e2eCF8f993Cbf86258a8"
+    static let baseAerodromeV2AeroUSDC = "0x6cDcb1C4A4D1C3C6d054b27AC5B77e89eAFb971d"
 
     static func ethereumUniswapV4xAeroUSDC() -> OnChainPricePoolConfig {
         OnChainPricePoolConfig(
@@ -282,11 +400,76 @@ struct OnChainPricePoolConfig: Codable, Equatable, Sendable {
         )
     }
 
+    static func baseAerodromeSlipstreamQuoterAeroUSDC(
+        tickSpacing: Int = 100,
+        quoteInputAmount: Double = 1.0,
+        crossChain: Bool = true
+    ) -> OnChainPricePoolConfig {
+        OnChainPricePoolConfig(
+            poolType: .slipstreamQuoter,
+            label: crossChain ? "Base QuoterV2 · AERO / USDC" : "Aerodrome QuoterV2 · AERO / USDC",
+            poolOrStateViewAddress: baseSlipstreamQuoterV2,
+            v4PoolID: "",
+            quoteSymbol: "USDC",
+            baseIsToken0: false,
+            baseDecimals: 18,
+            quoteDecimals: 6,
+            useIndependentRPC: crossChain,
+            customRPCPool: crossChain ? .defaultBase() : nil,
+            customMulticall3Address: MonitorItemConfig.canonicalMulticall3,
+            quoteInputMode: .fixedAmount,
+            quoteInputAmount: quoteInputAmount,
+            tokenInAddress: baseAeroAddress,
+            tokenOutAddress: baseUSDCAddress,
+            quoterTickSpacing: tickSpacing
+        )
+    }
+
+    static func baseAerodromeCLSpotAeroUSDC(crossChain: Bool = true) -> OnChainPricePoolConfig {
+        OnChainPricePoolConfig(
+            poolType: .uniswapV3OrCL,
+            label: crossChain ? "Base Aerodrome CL · AERO / USDC" : "Aerodrome CL · AERO / USDC",
+            poolOrStateViewAddress: baseAerodromeCLAeroUSDC100,
+            v4PoolID: "",
+            quoteSymbol: "USDC",
+            baseIsToken0: false,
+            baseDecimals: 18,
+            quoteDecimals: 6,
+            useIndependentRPC: crossChain,
+            customRPCPool: crossChain ? .defaultBase() : nil,
+            customMulticall3Address: MonitorItemConfig.canonicalMulticall3
+        )
+    }
+
+    static func baseAerodromeV2QuoteAeroUSDC(
+        quoteInputAmount: Double = 1.0,
+        crossChain: Bool = true
+    ) -> OnChainPricePoolConfig {
+        OnChainPricePoolConfig(
+            poolType: .aerodromeV2Quote,
+            label: crossChain ? "Base V2 Quote · AERO / USDC" : "Aerodrome V2 Quote · AERO / USDC",
+            poolOrStateViewAddress: baseAerodromeV2AeroUSDC,
+            v4PoolID: "",
+            quoteSymbol: "USDC",
+            baseIsToken0: false,
+            baseDecimals: 18,
+            quoteDecimals: 6,
+            useIndependentRPC: crossChain,
+            customRPCPool: crossChain ? .defaultBase() : nil,
+            customMulticall3Address: MonitorItemConfig.canonicalMulticall3,
+            quoteInputMode: .fixedAmount,
+            quoteInputAmount: quoteInputAmount,
+            tokenInAddress: baseAeroAddress,
+            tokenOutAddress: baseUSDCAddress,
+            quoterTickSpacing: 0
+        )
+    }
+
     static func baseAerodromeAeroUSDC() -> OnChainPricePoolConfig {
         OnChainPricePoolConfig(
             poolType: .uniswapV2,
             label: "Aerodrome V2 · AERO / USDC",
-            poolOrStateViewAddress: "0x6cDcb1C4A4D1C3C6d054b27AC5B77e89eAFb971d",
+            poolOrStateViewAddress: baseAerodromeV2AeroUSDC,
             v4PoolID: "",
             quoteSymbol: "USDC",
             baseIsToken0: false,
@@ -308,11 +491,32 @@ struct OnChainPricePoolConfig: Codable, Equatable, Sendable {
         )
     }
 
+    func effectiveInputAmount(forActualBalance actualBalance: Double?) -> Double {
+        let fallback = quoteInputAmount > 0 ? quoteInputAmount : 1.0
+        switch quoteInputMode {
+        case .fixedAmount:
+            return fallback
+        case .actualBalance:
+            if let actualBalance, actualBalance > 0.000001 {
+                return actualBalance
+            }
+            return fallback
+        }
+    }
+
+    func displayLabelWithQuoteHint(actualBalance: Double? = nil, tokenSymbol: String = "AERO") -> String {
+        let base = label.isEmpty ? poolType.displayName : label
+        guard poolType.isQuoterMode else { return base }
+        let amt = effectiveInputAmount(forActualBalance: actualBalance)
+        let amtStr = NumberFormatterUtil.formatToken(amt, maxDecimals: 2)
+        return "\(base) · 询价 \(amtStr) \(tokenSymbol)"
+    }
+
     var shortIdentifier: String {
         switch poolType {
         case .uniswapV4:
             return NumberFormatterUtil.shortAddress(v4PoolID)
-        case .uniswapV3OrCL, .uniswapV2:
+        case .uniswapV3OrCL, .uniswapV2, .slipstreamQuoter, .aerodromeV2Quote:
             return NumberFormatterUtil.shortAddress(poolOrStateViewAddress)
         case .disabled:
             return "未启用"
@@ -323,7 +527,7 @@ struct OnChainPricePoolConfig: Codable, Equatable, Sendable {
         switch poolType {
         case .uniswapV4:
             return v4PoolID
-        case .uniswapV3OrCL, .uniswapV2:
+        case .uniswapV3OrCL, .uniswapV2, .slipstreamQuoter, .aerodromeV2Quote:
             return poolOrStateViewAddress
         case .disabled:
             return ""
@@ -351,6 +555,8 @@ enum StatusBarIconMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
 enum StatusBarIconStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case templateDefault = "template"
+    case catFill = "cat.fill"
+    case catOutline = "cat"
     case sparkles = "sparkles"
     case circle = "circle.fill"
     case diamond = "diamond.fill"
@@ -362,6 +568,8 @@ enum StatusBarIconStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     var displayName: String {
         switch self {
         case .templateDefault: return "跟随模板默认"
+        case .catFill: return "小猫（实心）"
+        case .catOutline: return "小猫（线条）"
         case .sparkles: return "星芒 (Sparkles)"
         case .circle: return "圆点"
         case .diamond: return "菱形"
@@ -413,6 +621,7 @@ enum StatusBarSeparator: String, Codable, CaseIterable, Identifiable, Sendable {
 enum StatusBarLayoutMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case singleLine = "single_line"
     case stackedEqual = "stacked_equal"
+    case stackedValueDetail = "stacked_value_detail"
     case stackedLabelValue = "stacked_label_value"
 
     var id: String { rawValue }
@@ -421,7 +630,8 @@ enum StatusBarLayoutMode: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .singleLine: return "单行"
         case .stackedEqual: return "双层等大（上下两行 · 极省宽）"
-        case .stackedLabelValue: return "双层主次（上小下大 · 标签+数值）"
+        case .stackedValueDetail: return "双层上大下小（主值在上 · 副值在下）"
+        case .stackedLabelValue: return "双层上小下大（标签在上 · 主值在下）"
         }
     }
 
@@ -429,7 +639,8 @@ enum StatusBarLayoutMode: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .singleLine: return "单行"
         case .stackedEqual: return "双层等大"
-        case .stackedLabelValue: return "双层主次"
+        case .stackedValueDetail: return "上大下小"
+        case .stackedLabelValue: return "上小下大"
         }
     }
 }
@@ -472,6 +683,12 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
     var compactFont: Bool = false
     var stackedAlignment: StatusBarStackedAlignment = .center
 
+    /// 双行上行 / 下行自定义字号（0 表示跟随布局模式自动计算，有效范围 6.5...13.5 pt）
+    var topFontSize: Double = 0
+    var bottomFontSize: Double = 0
+    /// 是否柔化较小那一行（副行）的透明度，使主数值更突出
+    var dimSecondaryLine: Bool = true
+
     var iconMode: StatusBarIconMode = .always
     var iconStyle: StatusBarIconStyle = .templateDefault
     var prefix: String = ""
@@ -499,6 +716,9 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         layoutMode = try c.decodeIfPresent(StatusBarLayoutMode.self, forKey: .layoutMode) ?? .singleLine
         compactFont = try c.decodeIfPresent(Bool.self, forKey: .compactFont) ?? false
         stackedAlignment = try c.decodeIfPresent(StatusBarStackedAlignment.self, forKey: .stackedAlignment) ?? .center
+        topFontSize = try c.decodeIfPresent(Double.self, forKey: .topFontSize) ?? 0
+        bottomFontSize = try c.decodeIfPresent(Double.self, forKey: .bottomFontSize) ?? 0
+        dimSecondaryLine = try c.decodeIfPresent(Bool.self, forKey: .dimSecondaryLine) ?? true
         iconMode = try c.decodeIfPresent(StatusBarIconMode.self, forKey: .iconMode) ?? .always
         iconStyle = try c.decodeIfPresent(StatusBarIconStyle.self, forKey: .iconStyle) ?? .templateDefault
         prefix = try c.decodeIfPresent(String.self, forKey: .prefix) ?? ""
@@ -516,8 +736,51 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         showPositionID = try c.decodeIfPresent(Bool.self, forKey: .showPositionID) ?? false
     }
 
+    func resolvedTopFontSize() -> Double {
+        if topFontSize > 0 {
+            return min(13.5, max(6.5, topFontSize))
+        }
+        switch layoutMode {
+        case .singleLine: return compactFont ? 11.5 : 13.0
+        case .stackedEqual: return compactFont ? 8.5 : 9.2
+        case .stackedValueDetail: return compactFont ? 10.5 : 11.2
+        case .stackedLabelValue: return compactFont ? 7.2 : 7.8
+        }
+    }
+
+    func resolvedBottomFontSize() -> Double {
+        if bottomFontSize > 0 {
+            return min(13.0, max(6.5, bottomFontSize))
+        }
+        switch layoutMode {
+        case .singleLine: return compactFont ? 11.5 : 13.0
+        case .stackedEqual: return compactFont ? 8.5 : 9.2
+        case .stackedValueDetail: return compactFont ? 7.5 : 8.0
+        case .stackedLabelValue: return compactFont ? 10.2 : 11.2
+        }
+    }
+
     static func presetStandard() -> StatusBarDisplayOptions {
         StatusBarDisplayOptions()
+    }
+
+    static func presetStackedHeroTop() -> StatusBarDisplayOptions {
+        var o = StatusBarDisplayOptions()
+        o.layoutMode = .stackedValueDetail
+        o.compactFont = false
+        o.stackedAlignment = .trailing
+        o.topFontSize = 11.2
+        o.bottomFontSize = 8.0
+        o.dimSecondaryLine = true
+        o.iconMode = .warningsOnly
+        o.showTokenAmount = true
+        o.showTokenSymbol = false
+        o.showUSDValue = true
+        o.showDollarSign = true
+        o.tokenDecimals = 2
+        o.usdDecimals = 2
+        o.valueOrder = .tokenFirst
+        return o
     }
 
     static func presetStackedCompact() -> StatusBarDisplayOptions {
@@ -648,40 +911,48 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
                 bottomLine: nil
             )
 
-        case .stackedEqual:
+        case .stackedEqual, .stackedValueDetail:
             if let t = tokenWithSym, let u = rawUSD {
                 let topBase = (valueOrder == .tokenFirst) ? t : u
                 let botBase = (valueOrder == .tokenFirst) ? u : t
                 let top = joinWithPrefix(topBase)
                 let bot = extraText.map { "\(botBase) \($0)" } ?? botBase
-                return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: top, bottomLine: bot)
+                return StatusBarRenderedContent(layoutMode: layoutMode, topLine: top, bottomLine: bot)
             }
             if let t = tokenWithSym, let num = rawTokenNum {
                 if let ext = extraText {
-                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: joinWithPrefix(t), bottomLine: ext)
+                    return StatusBarRenderedContent(layoutMode: layoutMode, topLine: joinWithPrefix(t), bottomLine: ext)
                 }
                 if !pfx.isEmpty {
-                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: pfx, bottomLine: t)
+                    return StatusBarRenderedContent(layoutMode: layoutMode, topLine: t, bottomLine: pfx)
                 }
                 if showTokenSymbol && !sym.isEmpty {
-                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: sym, bottomLine: num)
+                    return StatusBarRenderedContent(
+                        layoutMode: layoutMode,
+                        topLine: layoutMode == .stackedValueDetail ? num : sym,
+                        bottomLine: layoutMode == .stackedValueDetail ? sym : num
+                    )
                 }
-                return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: num, bottomLine: nil)
+                return StatusBarRenderedContent(layoutMode: layoutMode, topLine: num, bottomLine: nil)
             }
             if let u = rawUSD {
                 if let ext = extraText {
-                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: joinWithPrefix(u), bottomLine: ext)
+                    return StatusBarRenderedContent(layoutMode: layoutMode, topLine: joinWithPrefix(u), bottomLine: ext)
                 }
                 if !pfx.isEmpty {
-                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: pfx, bottomLine: u)
+                    return StatusBarRenderedContent(layoutMode: layoutMode, topLine: u, bottomLine: pfx)
                 }
                 if showTokenSymbol && !sym.isEmpty {
-                    return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: sym, bottomLine: u)
+                    return StatusBarRenderedContent(
+                        layoutMode: layoutMode,
+                        topLine: layoutMode == .stackedValueDetail ? u : sym,
+                        bottomLine: layoutMode == .stackedValueDetail ? sym : u
+                    )
                 }
-                return StatusBarRenderedContent(layoutMode: .stackedEqual, topLine: u, bottomLine: nil)
+                return StatusBarRenderedContent(layoutMode: layoutMode, topLine: u, bottomLine: nil)
             }
             return StatusBarRenderedContent(
-                layoutMode: .stackedEqual,
+                layoutMode: layoutMode,
                 topLine: format(amount: amount, symbol: symbol, usd: usd, dailyAmount: dailyAmount, aprPercent: aprPercent),
                 bottomLine: nil
             )
@@ -816,6 +1087,92 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
     }
 }
 
+struct AeroChainSource: Codable, Identifiable, Equatable, Sendable {
+    var id: UUID
+    var enabled: Bool
+    var label: String
+    var networkPreset: AeroNetworkPreset
+    var rpcPool: RPCPoolConfig
+    var multicall3Address: String
+    /// 留空则自动复用主监控项的 wallet accountAddress
+    var accountAddress: String
+    var clFactoryAddress: String
+    var positionManagerAddress: String
+    var specificGaugeAddress: String
+    /// 为空数组时自动聚合该链下全部已质押 NFT；非空时仅跟踪勾选的 tokenID
+    var selectedTokenIDs: [String]
+
+    init(
+        id: UUID = UUID(),
+        enabled: Bool = true,
+        label: String,
+        networkPreset: AeroNetworkPreset,
+        rpcPool: RPCPoolConfig,
+        multicall3Address: String = MonitorItemConfig.canonicalMulticall3,
+        accountAddress: String = "",
+        clFactoryAddress: String,
+        positionManagerAddress: String,
+        specificGaugeAddress: String = "",
+        selectedTokenIDs: [String] = []
+    ) {
+        self.id = id
+        self.enabled = enabled
+        self.label = label
+        self.networkPreset = networkPreset
+        self.rpcPool = rpcPool
+        self.multicall3Address = multicall3Address
+        self.accountAddress = accountAddress
+        self.clFactoryAddress = clFactoryAddress
+        self.positionManagerAddress = positionManagerAddress
+        self.specificGaugeAddress = specificGaugeAddress
+        self.selectedTokenIDs = selectedTokenIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        networkPreset = try c.decodeIfPresent(AeroNetworkPreset.self, forKey: .networkPreset) ?? .baseMainnet
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? networkPreset.shortBadge
+        rpcPool = try c.decodeIfPresent(RPCPoolConfig.self, forKey: .rpcPool) ?? networkPreset.defaultRPCPool
+        multicall3Address = try c.decodeIfPresent(String.self, forKey: .multicall3Address) ?? MonitorItemConfig.canonicalMulticall3
+        accountAddress = try c.decodeIfPresent(String.self, forKey: .accountAddress) ?? ""
+        clFactoryAddress = try c.decodeIfPresent(String.self, forKey: .clFactoryAddress) ?? networkPreset.defaultCLFactory
+        positionManagerAddress = try c.decodeIfPresent(String.self, forKey: .positionManagerAddress) ?? networkPreset.defaultPositionManager
+        specificGaugeAddress = try c.decodeIfPresent(String.self, forKey: .specificGaugeAddress) ?? ""
+        selectedTokenIDs = try c.decodeIfPresent([String].self, forKey: .selectedTokenIDs) ?? []
+    }
+
+    static func presetBaseAerodrome(accountAddress: String = "") -> AeroChainSource {
+        AeroChainSource(
+            label: "Base",
+            networkPreset: .baseMainnet,
+            rpcPool: .defaultBase(),
+            multicall3Address: MonitorItemConfig.canonicalMulticall3,
+            accountAddress: accountAddress,
+            clFactoryAddress: AeroNetworkPreset.baseMainnet.defaultCLFactory,
+            positionManagerAddress: AeroNetworkPreset.baseMainnet.defaultPositionManager
+        )
+    }
+
+    static func presetEthereumAero(accountAddress: String = "") -> AeroChainSource {
+        AeroChainSource(
+            label: "ETH",
+            networkPreset: .ethereumMainnet,
+            rpcPool: .defaultEthereum(),
+            multicall3Address: MonitorItemConfig.canonicalMulticall3,
+            accountAddress: accountAddress,
+            clFactoryAddress: AeroNetworkPreset.ethereumMainnet.defaultCLFactory,
+            positionManagerAddress: AeroNetworkPreset.ethereumMainnet.defaultPositionManager
+        )
+    }
+
+    var displayBadge: String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? networkPreset.shortBadge : trimmed
+    }
+}
+
 struct AeroTemplateOptions: Codable, Equatable, Sendable {
     var networkPreset: AeroNetworkPreset = .ethereumMainnet
     var clFactoryAddress: String = AeroNetworkPreset.ethereumMainnet.defaultCLFactory
@@ -823,6 +1180,24 @@ struct AeroTemplateOptions: Codable, Equatable, Sendable {
     var rewardSymbol: String = "AERO"
     var specificGaugeAddress: String = ""
     var pricePool: OnChainPricePoolConfig = .ethereumUniswapV4xAeroUSDC()
+    /// 主链已勾选的 NFT tokenIDs（空数组 = 自动聚合全部已质押仓位）
+    var primarySelectedTokenIDs: [String] = []
+    /// 额外聚合的跨链或多钱包 Aero / Aerodrome 仓位来源
+    var extraSources: [AeroChainSource] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        networkPreset = try c.decodeIfPresent(AeroNetworkPreset.self, forKey: .networkPreset) ?? .ethereumMainnet
+        clFactoryAddress = try c.decodeIfPresent(String.self, forKey: .clFactoryAddress) ?? networkPreset.defaultCLFactory
+        positionManagerAddress = try c.decodeIfPresent(String.self, forKey: .positionManagerAddress) ?? networkPreset.defaultPositionManager
+        rewardSymbol = try c.decodeIfPresent(String.self, forKey: .rewardSymbol) ?? "AERO"
+        specificGaugeAddress = try c.decodeIfPresent(String.self, forKey: .specificGaugeAddress) ?? ""
+        pricePool = try c.decodeIfPresent(OnChainPricePoolConfig.self, forKey: .pricePool) ?? networkPreset.defaultPricePool
+        primarySelectedTokenIDs = try c.decodeIfPresent([String].self, forKey: .primarySelectedTokenIDs) ?? []
+        extraSources = try c.decodeIfPresent([AeroChainSource].self, forKey: .extraSources) ?? []
+    }
 }
 
 struct TokenBalanceOptions: Codable, Equatable, Sendable {
@@ -1006,6 +1381,42 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
         let trimmed = accountAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("0x"), trimmed.count == 42 else { return nil }
         return URL(string: "https://revert.finance/#/account/\(trimmed)")
+    }
+
+    /// 汇总该 Aero 监控项下的所有已启用链/钱包来源（第 0 项始终为主来源，id 固定为 monitor.id）
+    func resolvedAeroSources() -> [AeroChainSource] {
+        var sources: [AeroChainSource] = [
+            AeroChainSource(
+                id: id,
+                enabled: true,
+                label: aeroOptions.networkPreset.shortBadge,
+                networkPreset: aeroOptions.networkPreset,
+                rpcPool: rpcPool,
+                multicall3Address: multicall3Address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? MonitorItemConfig.canonicalMulticall3
+                    : multicall3Address,
+                accountAddress: accountAddress,
+                clFactoryAddress: aeroOptions.clFactoryAddress,
+                positionManagerAddress: aeroOptions.positionManagerAddress,
+                specificGaugeAddress: aeroOptions.specificGaugeAddress,
+                selectedTokenIDs: aeroOptions.primarySelectedTokenIDs
+            )
+        ]
+
+        for extra in aeroOptions.extraSources where extra.enabled {
+            var resolved = extra
+            if resolved.accountAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolved.accountAddress = accountAddress
+            }
+            if resolved.multicall3Address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolved.multicall3Address = MonitorItemConfig.canonicalMulticall3
+            }
+            if resolved.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolved.label = resolved.networkPreset.shortBadge
+            }
+            sources.append(resolved)
+        }
+        return sources
     }
 }
 
