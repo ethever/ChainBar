@@ -220,13 +220,11 @@ final class AppController: ObservableObject {
 
         fetchTask = Task { [weak self] in
             guard let self else { return }
-            let provider = MonitorProviderRegistry.provider(for: monitor.kind)
             do {
-                let snapshot = try await provider.fetchSnapshot(
+                let snapshot = try await RustCoreBridge.fetchSnapshot(
                     config: monitor,
                     mode: effectiveMode,
-                    lastSnapshot: previous,
-                    forceDiscovery: forceDiscovery
+                    lastSnapshot: previous
                 )
                 guard !Task.isCancelled else { return }
                 guard self.activeMonitor.id == monitor.id else { return }
@@ -272,15 +270,15 @@ final class AppController: ObservableObject {
     }
 
     func probeEndpoint(_ endpoint: RPCEndpoint, multicall3Address: String) async -> RPCEndpointProbeResult {
-        await RPCPoolClient.shared.probeEndpoint(endpoint, multicall3Address: multicall3Address)
+        await RustCoreBridge.probeEndpoint(endpoint, multicall3Address: multicall3Address)
     }
 
     func probeAllEnabled(pool: RPCPoolConfig, multicall3Address: String) async -> [UUID: RPCEndpointProbeResult] {
-        await RPCPoolClient.shared.probeAllEnabled(pool: pool, multicall3Address: multicall3Address)
+        await RustCoreBridge.probeAllEnabled(pool: pool, multicall3Address: multicall3Address)
     }
 
     func discoverStakedPositions(for source: AeroChainSource) async throws -> (positions: [DiscoveredStakedPosition], scannedGaugeCount: Int) {
-        try await MonitorProviderRegistry.aeroProvider.discoverStakedPositions(for: source)
+        try await RustCoreBridge.discoverStakedPositions(for: source)
     }
 
     /// 一次性将旧版配置首次自动发现的仓位固化到 config.json，之后运行期永不重复扫厂

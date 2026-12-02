@@ -49,7 +49,24 @@ if [[ ! -f "${ICON_ICNS}" && -f "${PROJECT_DIR}/scripts/generate-icon.swift" ]];
     swift "${PROJECT_DIR}/scripts/generate-icon.swift" "${ICON_ICNS}"
 fi
 
-echo "==> 编译 Release 版本 (${APP_NAME} v${VERSION}) ..."
+echo "==> 1/2 编译 Rust + Alloy 原生区块链核心 (libchainbar_core.a) ..."
+if ! command -v cargo >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
+    for candidate in \
+        "$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin" \
+        "$HOME/.rustup/toolchains/stable-x86_64-apple-darwin/bin" \
+        "$HOME/.cargo/bin"; do
+        if [[ -x "${candidate}/cargo" ]] && "${candidate}/cargo" --version >/dev/null 2>&1; then
+            export PATH="${candidate}:${PATH}"
+            break
+        fi
+    done
+fi
+command -v cargo >/dev/null 2>&1 || { echo "ERROR: 未找到可用的 Rust cargo 工具链，请先安装 Rust (https://rustup.rs)" >&2; exit 1; }
+cargo build --release --manifest-path "${PROJECT_DIR}/rust/chainbar-core/Cargo.toml"
+RUST_STATIC_LIB="${PROJECT_DIR}/rust/chainbar-core/target/release/libchainbar_core.a"
+[[ -f "${RUST_STATIC_LIB}" ]] || { echo "ERROR: 未找到 Rust 静态库产物 ${RUST_STATIC_LIB}" >&2; exit 1; }
+
+echo "==> 2/2 编译 Swift 原生壳并静态链接 libchainbar_core.a (${APP_NAME} v${VERSION}) ..."
 swift build --disable-sandbox -c release
 
 BIN_PATH="${PROJECT_DIR}/.build/release/${APP_NAME}"

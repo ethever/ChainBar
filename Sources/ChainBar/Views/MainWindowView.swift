@@ -10,7 +10,7 @@ enum MainWindowTab: String, CaseIterable, Identifiable {
 enum SettingsSectionTab: String, CaseIterable, Identifiable {
     case sources = "仓位与链"
     case pricing = "价格来源"
-    case appearance = "状态栏外观"
+    case appearance = "外观与弹窗"
     case general = "通用与策略"
 
     var id: String { rawValue }
@@ -265,7 +265,7 @@ struct MainWindowView: View {
     let onQuit: () -> Void
 
     private var isAddressValid: Bool {
-        (try? ABICodec.normalizeAddress(vm.draft.accountAddress)) != nil
+        EVMAddressValidator.isValid(vm.draft.accountAddress)
     }
 
     private var hasUnsavedChanges: Bool {
@@ -840,7 +840,7 @@ struct MainWindowView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
-                    Text("运行期直连已锁定仓位 · 零全厂扫描 · 零外部价格 API")
+                    Text("Rust + Alloy 链上引擎 · 运行期直连已锁定仓位 · 零外部价格 API")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -955,7 +955,7 @@ struct MainWindowView: View {
             pipelineNodeButton(
                 tab: .appearance,
                 stepNumber: showPricingStep ? "③" : "②",
-                title: "状态栏外观",
+                title: "外观与弹窗",
                 subtitle: appearancePipelineSummary,
                 warningDot: false
             )
@@ -1368,7 +1368,7 @@ struct MainWindowView: View {
         let effectiveAddr = accountBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? vm.draft.accountAddress
             : accountBinding.wrappedValue
-        let addrOK = (try? ABICodec.normalizeAddress(effectiveAddr)) != nil
+        let addrOK = EVMAddressValidator.isValid(effectiveAddr)
         let rpcCount = rpcPoolBinding.wrappedValue.enabledEndpoints.count
         let rpcPreview = rpcPoolBinding.wrappedValue.enabledEndpoints.prefix(2).map(\.displayLabel).joined(separator: ", ")
 
@@ -2101,7 +2101,7 @@ struct MainWindowView: View {
             TextField("自定义前缀（留空不显示）", text: $vm.draft.statusBarDisplay.prefix, prompt: Text("例如 Aero / ◆"))
         }
 
-        Section("③ 数值内容与弹窗隐私") {
+        Section("③ 状态栏数值内容") {
             Toggle("显示代币余额数值", isOn: $vm.draft.statusBarDisplay.showTokenAmount)
 
             if disp.showTokenAmount {
@@ -2163,11 +2163,18 @@ struct MainWindowView: View {
                 Toggle("附加日产出（+x.x/d）", isOn: $vm.draft.statusBarDisplay.showDailyRate)
                 Toggle("附加估算 APR（xx.x%）", isOn: $vm.draft.statusBarDisplay.showAPR)
             }
+        }
 
-            Toggle("状态栏弹窗显示钱包地址", isOn: $vm.draft.statusBarDisplay.showAddressInPopover)
+        Section {
+            Toggle("弹窗显示钱包地址", isOn: $vm.draft.statusBarDisplay.showAddressInPopover)
             if vm.draft.kind == .aeroRewards {
-                Toggle("显示仓位 NFT ID", isOn: $vm.draft.statusBarDisplay.showPositionID)
+                Toggle("弹窗与总览显示仓位 NFT ID", isOn: $vm.draft.statusBarDisplay.showPositionID)
             }
+        } header: {
+            Text("④ 弹窗与总览显示（隐私控制）")
+        } footer: {
+            Text("以上选项仅控制点击状态栏弹出的详情弹窗与主界面总览，不影响顶部状态栏内容；默认关闭以防截屏泄露地址与 NFT ID。")
+                .font(.caption2)
         }
     }
 

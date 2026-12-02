@@ -1,0 +1,38 @@
+[package]
+name = "chainbar-core"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Rust + Alloy EVM on-chain engine for ChainBar macOS menu bar monitor"
+
+[lib]
+name = "chainbar_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+alloy = { version = "1.7", default-features = false, features = [
+    "std",
+    "sol-types",
+    "contract",
+    "providers",
+    "provider-http",
+    "transports",
+    "transport-http",
+    "reqwest",
+    "reqwest-native-tls",
+    "rpc-types-eth",
+    "eips",
+    "serde",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.9"
+thiserror = "2"
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

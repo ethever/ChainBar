@@ -34,6 +34,10 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
+      - name: Run Rust + Alloy core unit tests
+        run: |
+          cargo test --manifest-path rust/chainbar-core/Cargo.toml
+
       - name: Build ChainBar.app (arm64) & package zip
         run: |
           chmod +x build-app.sh
@@ -62,7 +66,7 @@ jobs:
           NOTES=$(cat <<EOF
           ## ChainBar ${TAG} (macOS Apple Silicon)
 
-          - Pure Swift 6 + SwiftUI + AppKit native menu bar monitor
+          - Rust + Alloy 1.x native EVM core (`libchainbar_core.a`) statically linked into a Swift 6 + SwiftUI + AppKit native macOS menu bar app
           - 100% Multicall3 atomic queries & pure on-chain pool pricing (zero external price APIs)
           - Multi-RPC pool racing (K-of-N / Race All / Failover / Random / Round-Robin) with strict \`blockNumber > localBlock\` monotonic guard
           - SHA-256: \`${SHA}\`

@@ -1,0 +1,4 @@
+module CChainBarCore {
+    header "chainbar_core.h"
+    export *
+}

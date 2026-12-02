@@ -43,72 +43,20 @@ struct ChainBarMain {
         }
     }
 
-    // MARK: - Built-in Self Test (Keccak-256 + Multicall3 Codec + On-Chain Pool Price Math)
+    // MARK: - Built-in Self Test (Rust + Alloy Core + SwiftUI Config / Formatter / Alert Math)
 
     private static func runSelfTest() {
-        let cases: [(String, String)] = [
-            ("aggregate3((address,bool,bytes)[])", "82ad56cb"),
-            ("getBlockNumber()", "42cbb15c"),
-            ("getCurrentBlockTimestamp()", "0f28c97d"),
-            ("getChainId()", "3408e470"),
-            ("getSlot0(bytes32)", "c815641c"),
-            ("allPoolsLength()", "efde4e64"),
-            ("allPools(uint256)", "41d1de97"),
-            ("earned(address)", "008cc262"),
-            ("earned(address,uint256)", "3e491d47"),
-            ("earned(address,uint256[])", "d942be03"),
-            ("balanceOf(address)", "70a08231"),
-            ("stakedValues(address)", "4b937763"),
-            ("positions(uint256)", "99fbab88"),
-            ("quoteExactInputSingle((address,address,uint256,int24,uint160))", "9e7defe6"),
-            ("getAmountOut(uint256,address)", "f140a35a")
-        ]
-        for (sig, expected) in cases {
-            guard let got = try? ABICodec.selectorFromSignatureOrHex(sig), got == expected else {
-                fputs("FAIL: selector mismatch for \(sig), expected \(expected)\n", stderr)
-                exit(1)
-            }
+        let rustResult: String
+        do {
+            rustResult = try RustCoreBridge.runCoreSelfTest()
+        } catch {
+            fputs("FAIL: Rust + Alloy core self-test failed: \(error.localizedDescription)\n", stderr)
+            exit(1)
         }
 
-        // Verify signed int24 negative decoding
-        let negTickWord = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6" // -10
-        assert(ABICodec.decodeInt(word: negTickWord) == -10, "Negative int24 decode failed")
-
-        // Verify Multicall3 aggregate3 encoding has expected selector prefix
-        let encodedMC3 = (try? ABICodec.encodeAggregate3([
-            Multicall3Call(target: MonitorItemConfig.canonicalMulticall3, callData: "0x42cbb15c"),
-            Multicall3Call(target: MonitorItemConfig.canonicalMulticall3, callData: "0x0f28c97d")
-        ])) ?? ""
-        assert(encodedMC3.hasPrefix("0x82ad56cb"), "Multicall3 encodeAggregate3 prefix invalid")
-
-        // Verify Uniswap V4 xAERO/USDC sqrtPriceX96 decoding: 47904633768178556859516 -> ~$0.3656
-        let sqrtHex = "0x000000000000000000000000000000000000000000000a25c39c30a15ef61b7c"
-        let decodedV4Price = ABICodec.decodePricePoolUSD(hexResult: sqrtHex, pool: .ethereumUniswapV4xAeroUSDC()) ?? 0
-        assert(abs(decodedV4Price - 0.36559) < 0.001, "Uniswap V4 price math failed: \(decodedV4Price)")
-
-        // Verify big-number scaled uint256 encoding (no UInt64 overflow for > 18.44 AERO) + Base QuoterV2 & V2 Quote (Issue #6)
-        let oneAeroWord = (try? ABICodec.encodeScaledAmountWord(1.0, decimals: 18)) ?? ""
-        assert(oneAeroWord == "0000000000000000000000000000000000000000000000000de0b6b3a7640000", "1e18 encode mismatch: \(oneAeroWord)")
-        let bigAeroWord = (try? ABICodec.encodeScaledAmountWord(1234.5, decimals: 18)) ?? ""
-        assert(ABICodec.decodeUInt256ToDouble(word: bigAeroWord) > 1.234e21, "Large uint256 scale overflowed: \(bigAeroWord)")
-
-        let baseQuoter = OnChainPricePoolConfig.baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1.0, crossChain: true)
-        let quoterCall = ABICodec.pricePoolCall(for: baseQuoter, actualBalance: 50.0)
-        assert(quoterCall?.callData.hasPrefix("0x9e7defe6") == true, "QuoterV2 calldata prefix invalid")
-        // 400483 (0x61c63) USDC raw = $0.400483 for 1 AERO
-        let quoterHex = "0x0000000000000000000000000000000000000000000000000000000000061c63"
-        let decodedQuoterPrice = ABICodec.decodePricePoolUSD(hexResult: quoterHex, pool: baseQuoter, actualBalance: 50.0) ?? 0
-        assert(abs(decodedQuoterPrice - 0.400483) < 0.00001, "Base QuoterV2 decode mismatch: \(decodedQuoterPrice)")
-
-        var actualBalQuoter = baseQuoter
-        actualBalQuoter.quoteInputMode = .actualBalance
-        // If 10 AERO yields $3.95 USDC (3_950_000 = 0x3c45e0), unit price = $0.395
-        let tenAeroOutHex = "0x00000000000000000000000000000000000000000000000000000000003c45e0"
-        let decodedActualPrice = ABICodec.decodePricePoolUSD(hexResult: tenAeroOutHex, pool: actualBalQuoter, actualBalance: 10.0) ?? 0
-        assert(abs(decodedActualPrice - 0.395) < 0.0001, "Actual-balance Quoter unit price mismatch: \(decodedActualPrice)")
-
-        let baseV2Q = OnChainPricePoolConfig.baseAerodromeV2QuoteAeroUSDC(quoteInputAmount: 1.0, crossChain: true)
-        assert(ABICodec.pricePoolCall(for: baseV2Q)?.callData.hasPrefix("0xf140a35a") == true, "Aerodrome V2 getAmountOut prefix invalid")
+        // Verify EVM address validation helper
+        assert(EVMAddressValidator.isValid(MonitorItemConfig.canonicalMulticall3), "Valid canonical Multicall3 address rejected")
+        assert(!EVMAddressValidator.isValid("0x1234"), "Short invalid address accepted")
 
         // Verify backward-compatible JSON decode for OnChainPricePoolConfig & AeroTemplateOptions
         let legacyPoolJSON = #"{"poolType":"uniswap_v4","label":"V4","poolOrStateViewAddress":"0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227","v4PoolID":"0x09289be6aecf0391b22d9b1af27db7b29996cb27f7a296c0d01b2fdb148b58a0","quoteSymbol":"USDC","baseIsToken0":true,"baseDecimals":18,"quoteDecimals":6}"#.data(using: .utf8)!
@@ -183,29 +131,7 @@ struct ChainBarMain {
         assert(migrated.rpcPool.enabledEndpoints.count == 1 && migrated.rpcPool.enabledEndpoints[0].url == "http://127.0.0.1:8545", "Legacy rpcURL migration failed")
         assert(migrated.rpcPool.requireMonotonicBlock == true && migrated.rpcPool.routingMode == .fastestKOfN, "Default RPC pool settings mismatch")
 
-        // Verify strict monotonic block filter (accept > local block; local = 0 when absent) & K-of-N wave partitioning
-        let genesisHead = ChainHeadInfo(blockNumber: 0, blockTimestamp: 0, chainID: 1, usedMulticall3: true)
-        let firstHead = ChainHeadInfo(blockNumber: 1, blockTimestamp: 1000, chainID: 1, usedMulticall3: true)
-        let staleHead = ChainHeadInfo(blockNumber: 99, blockTimestamp: 1000, chainID: 1, usedMulticall3: true)
-        let equalHead = ChainHeadInfo(blockNumber: 100, blockTimestamp: 1000, chainID: 1, usedMulticall3: true)
-        let newerHead = ChainHeadInfo(blockNumber: 101, blockTimestamp: 1012, chainID: 1, usedMulticall3: true)
-        let otherChainHead = ChainHeadInfo(blockNumber: 50, blockTimestamp: 1000, chainID: 8453, usedMulticall3: true)
-        let otherChainZero = ChainHeadInfo(blockNumber: 0, blockTimestamp: 0, chainID: 8453, usedMulticall3: true)
-        assert(!RPCPoolClient.isBlockAcceptable(genesisHead, enforceMonotonic: true, minBlock: 0, expectedChainID: nil), "Genesis block 0 should not satisfy > 0")
-        assert(RPCPoolClient.isBlockAcceptable(firstHead, enforceMonotonic: true, minBlock: 0, expectedChainID: nil), "Block 1 should satisfy > 0 when local is 0")
-        assert(!RPCPoolClient.isBlockAcceptable(staleHead, enforceMonotonic: true, minBlock: 100, expectedChainID: 1), "Stale block < local should be rejected")
-        assert(!RPCPoolClient.isBlockAcceptable(equalHead, enforceMonotonic: true, minBlock: 100, expectedChainID: 1), "Equal block == local MUST be rejected so stuck fast RPCs cannot starve fresher nodes")
-        assert(RPCPoolClient.isBlockAcceptable(newerHead, enforceMonotonic: true, minBlock: 100, expectedChainID: 1), "Strictly newer block > local should be accepted")
-        assert(RPCPoolClient.isBlockAcceptable(staleHead, enforceMonotonic: false, minBlock: 100, expectedChainID: 1), "Disabled monotonic should accept stale")
-        assert(RPCPoolClient.isBlockAcceptable(otherChainHead, enforceMonotonic: true, minBlock: 100, expectedChainID: 1), "Different chain resets local watermark to 0 and accepts > 0")
-        assert(!RPCPoolClient.isBlockAcceptable(otherChainZero, enforceMonotonic: true, minBlock: 100, expectedChainID: 1), "Different chain block 0 should still be rejected")
-
-        let fiveRPCs = (1...5).map { RPCEndpoint(label: "RPC-\($0)", url: "https://rpc\($0).example", enabled: true) }
-        let waves = RPCPoolClient.planWaves(for: fiveRPCs, mode: .fastestKOfN, sampleCount: 2)
-        assert(waves.map(\.count) == [2, 2, 1], "K-of-N waves shape mismatch")
-        assert(Set(waves.flatMap { $0.map(\.id) }).count == 5, "K-of-N waves must cover all enabled endpoints without duplication")
-
-        print("SELF_TEST_OK: Keccak-256 (\(cases.count) selectors), Multicall3 ABI, V4 xAERO/USDC ($\(String(format: "%.4f", decodedV4Price))), status bar formatters, RPCPool K-of-N waves & monotonic guard verified")
+        print("SELF_TEST_OK: \(rustResult) | Swift UI/Config/Alerts/Formatters verified")
     }
 
     // MARK: - Headless One-Shot Verification CLI (Full + Lightweight Multicall3 comparison)
@@ -216,29 +142,39 @@ struct ChainBarMain {
         Task {
             let cfg = ConfigStore.load()
             let item = cfg.activeMonitor
-            let provider = MonitorProviderRegistry.provider(for: item.kind)
             do {
                 // 1. First fetch (local block = 0 => requires block > 0)
-                let fullSnap = try await provider.fetchSnapshot(
+                let fullSnap = try await RustCoreBridge.fetchSnapshot(
                     config: item,
                     mode: .full,
-                    lastSnapshot: nil,
-                    forceDiscovery: true
+                    lastSnapshot: nil
                 )
                 // 2. Verify strict '>' guard against immediate same-block re-query
                 let strictGuardStatus: String
                 do {
-                    let newer = try await provider.fetchSnapshot(
+                    let newer = try await RustCoreBridge.fetchSnapshot(
                         config: item,
                         mode: .lightweight,
-                        lastSnapshot: fullSnap,
-                        forceDiscovery: false
+                        lastSnapshot: fullSnap
                     )
                     strictGuardStatus = "advanced to #\(newer.blockNumber) (> #\(fullSnap.blockNumber))"
                 } catch RPCPoolError.staleBlock(let got, let local) {
                     strictGuardStatus = "rejected same/older block #\(got) <= #\(local) (OK)"
                 }
                 // 3. Benchmark lightweight single-Multicall3 path with synthetic watermark (block - 1)
+                let priorHeads = fullSnap.chainHeads.map {
+                    ChainSourceHead(
+                        sourceID: $0.sourceID,
+                        label: $0.label,
+                        chainID: $0.chainID,
+                        blockNumber: $0.blockNumber > 0 ? $0.blockNumber - 1 : 0,
+                        blockTimestamp: $0.blockTimestamp,
+                        usedMulticall3: $0.usedMulticall3,
+                        usedRPCURL: $0.usedRPCURL,
+                        usedRPCLabel: $0.usedRPCLabel,
+                        latencyMs: $0.latencyMs
+                    )
+                }
                 let priorWatermark = MonitorSnapshot(
                     monitorID: fullSnap.monitorID,
                     fetchedAt: fullSnap.fetchedAt,
@@ -255,6 +191,7 @@ struct ChainBarMain {
                     rawDailyAmount: fullSnap.rawDailyAmount,
                     statusBarText: fullSnap.statusBarText,
                     statusBarBadgeWarning: fullSnap.statusBarBadgeWarning,
+                    hasPartialSyncWarning: fullSnap.hasPartialSyncWarning,
                     heroTitle: fullSnap.heroTitle,
                     heroPrimaryValue: fullSnap.heroPrimaryValue,
                     heroSecondaryValue: fullSnap.heroSecondaryValue,
@@ -263,15 +200,15 @@ struct ChainBarMain {
                     priceSourceSummary: fullSnap.priceSourceSummary,
                     metrics: fullSnap.metrics,
                     aeroPositions: fullSnap.aeroPositions,
+                    chainHeads: priorHeads,
                     note: fullSnap.note
                 )
-                let lightSnap = try await provider.fetchSnapshot(
+                let lightSnap = try await RustCoreBridge.fetchSnapshot(
                     config: item,
                     mode: .lightweight,
-                    lastSnapshot: priorWatermark,
-                    forceDiscovery: false
+                    lastSnapshot: priorWatermark
                 )
-                print("=== ChainBar --once (100% On-Chain Multicall3) ===")
+                print("=== ChainBar --once (\(RustCoreBridge.coreVersion())) ===")
                 print("Monitor:    \(item.name) (\(item.kind.rawValue))")
                 print("WinnerRPC:  \(lightSnap.usedRPCLabel) (\(lightSnap.usedRPCURL)) · strategy=\(item.rpcPool.modeSummary) · strictGreater=\(item.rpcPool.requireMonotonicBlock)")
                 print("Strict>:    \(strictGuardStatus)")
@@ -313,32 +250,11 @@ struct ChainBarMain {
     private static func runBasePriceProbeCLI() {
         let sem = DispatchSemaphore(value: 0)
         Task {
-            let pools: [(String, OnChainPricePoolConfig)] = [
-                ("Base Slipstream QuoterV2 (1 AERO)", .baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1.0, crossChain: true)),
-                ("Base Slipstream QuoterV2 (1000 AERO)", .baseAerodromeSlipstreamQuoterAeroUSDC(tickSpacing: 100, quoteInputAmount: 1000.0, crossChain: true)),
-                ("Base Aerodrome V2 Quote (1 AERO)", .baseAerodromeV2QuoteAeroUSDC(quoteInputAmount: 1.0, crossChain: true)),
-                ("Base Aerodrome CL Spot (ts=100)", .baseAerodromeCLSpotAeroUSDC(crossChain: true))
-            ]
-            var rpcPool = RPCPoolConfig.defaultBase()
-            rpcPool.requireMonotonicBlock = false
             do {
-                let calls = pools.compactMap { ABICodec.pricePoolCall(for: $0.1) }
-                let outcome = try await RPCPoolClient.shared.executeMulticallWithHead(
-                    pool: rpcPool,
-                    multicall3Address: MonitorItemConfig.canonicalMulticall3,
-                    calls: calls,
-                    blockTag: "latest",
-                    minBlockNumber: 0,
-                    expectedChainID: nil
-                )
-                print("=== Base Cross-Chain Price Probe (Chain \(outcome.head.chainID) · #\(outcome.head.blockNumber) · \(outcome.winner.displayLabel) · \(outcome.latencyMs)ms) ===")
-                for (i, item) in pools.enumerated() {
-                    let price = ABICodec.decodePricePoolUSD(hexResult: outcome.results[i], pool: item.1)
-                    guard let price, price > 0 else {
-                        fputs("FAIL: could not decode price for \(item.0)\n", stderr)
-                        exit(1)
-                    }
-                    print(String(format: "OK: %-38s => $%.6f USDC", (item.0 as NSString).utf8String!, price))
+                let res = try await RustCoreBridge.probeBasePricesLive()
+                print("=== Base Cross-Chain Price Probe (Rust+Alloy · Chain \(res.chainID) · #\(res.blockNumber) · \(res.winnerLabel) · \(res.latencyMs)ms) ===")
+                for entry in res.entries {
+                    print(String(format: "OK: %-38s => $%.6f USDC", (entry.label as NSString).utf8String!, entry.priceUSD))
                 }
                 fflush(stdout)
                 exit(0)
@@ -359,9 +275,9 @@ struct ChainBarMain {
             let src = AeroChainSource.presetBaseAerodrome(accountAddress: addr)
             let t0 = Date()
             do {
-                let (found, gaugeCount) = try await MonitorProviderRegistry.aeroProvider.discoverStakedPositions(for: src)
+                let (found, gaugeCount) = try await RustCoreBridge.discoverStakedPositions(for: src)
                 let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                print("=== Base Aero Staked Scan (\(ms)ms · scanned \(gaugeCount) gauges) ===")
+                print("=== Base Aero Staked Scan (Rust+Alloy · \(ms)ms · scanned \(gaugeCount) gauges) ===")
                 print("Found: \(found.count) staked positions")
                 for p in found {
                     let liq = p.liquidityUSD.map { NumberFormatterUtil.formatUSD($0) } ?? "N/A"

@@ -1,6 +1,7 @@
 .build/
 .swiftpm/
 dist/
+rust/chainbar-core/target/
 *.iconset/
 .DS_Store
 *.swp

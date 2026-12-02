@@ -1,5 +1,18 @@
 import Foundation
 
+enum EVMAddressValidator {
+    static func isValid(_ address: String) -> Bool {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body: Substring
+        if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
+            body = trimmed.dropFirst(2)
+        } else {
+            body = trimmed[...]
+        }
+        return body.count == 40 && body.allSatisfy(\.isHexDigit)
+    }
+}
+
 enum TemplateKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case aeroRewards = "aero_rewards"
     case tokenBalance = "token_balance"
@@ -692,7 +705,7 @@ enum StatusBarAlertKind: Equatable, Sendable {
         switch self {
         case .critical: return "RPC 断开或区块滞后超过 60 秒"
         case .latency: return "节点响应较慢或区块延迟（20–60 秒）"
-        case .outOfRange: return "LP 仓位超出价格区间（可在「状态栏外观」关闭此提示）"
+        case .outOfRange: return "LP 仓位超出价格区间（可在「外观与弹窗」关闭此提示）"
         }
     }
 }
