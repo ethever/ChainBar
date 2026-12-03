@@ -688,6 +688,13 @@ struct MainWindowView: View {
                         }
                     }
 
+                    if controller.activeMonitor.statusBarDisplay.showClaimGasInPopover {
+                        nativeSurface {
+                            ClaimGasSectionView(controller: controller, compact: false)
+                                .padding(16)
+                        }
+                    }
+
                     if let note = snap.note {
                         nativeSurface {
                             HStack(spacing: 10) {
@@ -918,7 +925,17 @@ struct MainWindowView: View {
     }
 
     private var generalPipelineSummary: String {
-        "\(vm.draft.refreshIntervalSeconds)s · \(vm.draft.rpcPool.routingMode.shortName)"
+        let gasTag: String
+        if !vm.draft.statusBarDisplay.showClaimGasInPopover {
+            gasTag = vm.draft.rpcPool.routingMode.shortName
+        } else if vm.draft.gasRefreshIntervalSeconds <= 0 {
+            gasTag = "Gas 手动"
+        } else if vm.draft.gasRefreshIntervalSeconds < 60 {
+            gasTag = "Gas \(vm.draft.gasRefreshIntervalSeconds)s"
+        } else {
+            gasTag = "Gas \(vm.draft.gasRefreshIntervalSeconds / 60)m"
+        }
+        return "\(vm.draft.refreshIntervalSeconds)s · \(gasTag)"
     }
 
     private var settingsPipelineHeader: some View {
@@ -1029,23 +1046,53 @@ struct MainWindowView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Sticky Live Menu Bar Preview
+    // MARK: - Sticky Live Menu Bar Preview (Pixel-Identical Shared StatusBarRenderer)
 
-    private var previewSampleValues: (amount: Double, symbol: String, usd: Double?, daily: Double?, apr: Double?) {
-        let liveSnap = (vm.selectedID == controller.activeMonitor.id) ? controller.state.latestSnapshot : nil
-        let sampleAmount = liveSnap?.rawPrimaryAmount ?? 31.42
-        let sampleSymbol: String = {
-            if let s = liveSnap?.rawPrimarySymbol { return s }
-            switch vm.draft.kind {
-            case .aeroRewards: return vm.draft.aeroOptions.rewardSymbol.isEmpty ? "AERO" : vm.draft.aeroOptions.rewardSymbol
-            case .tokenBalance: return vm.draft.tokenBalanceOptions.customSymbol.isEmpty ? "ETH" : vm.draft.tokenBalanceOptions.customSymbol
-            case .customEthCall: return vm.draft.customCallOptions.unitLabel
-            }
-        }()
-        let sampleUSD = liveSnap?.rawUSDValue ?? (vm.draft.kind == .customEthCall ? nil : 12.58)
-        let sampleDaily = liveSnap?.rawDailyAmount ?? (vm.draft.kind == .aeroRewards ? 8.95 : nil)
-        let sampleAPR = liveSnap?.estimatedAPRPercent ?? (vm.draft.kind == .aeroRewards ? 24.3 : nil)
-        return (sampleAmount, sampleSymbol, sampleUSD, sampleDaily, sampleAPR)
+    private var previewSampleValues: (
+        amount: Double,
+        symbol: String,
+        usd: Double?,
+        daily: Double?,
+        apr: Double?,
+        hasLiveSnapshot: Bool,
+        freshness: FreshnessLevel,
+        outOfRange: Bool
+    ) {
+        let isEditingActive = (vm.selectedID == controller.activeMonitor.id)
+        let liveSnap = isEditingActive ? controller.state.latestSnapshot : nil
+        if let snap = liveSnap {
+            let symbol = snap.rawPrimarySymbol ?? defaultPreviewSymbol
+            let hasError = (controller.state.errorMessage != nil)
+            let freshness = snap.freshnessLevel(hasError: hasError)
+            return (
+                snap.rawPrimaryAmount ?? 0,
+                symbol,
+                snap.rawUSDValue,
+                snap.rawDailyAmount,
+                snap.estimatedAPRPercent,
+                true,
+                freshness,
+                snap.statusBarBadgeWarning
+            )
+        }
+        return (
+            31.42,
+            defaultPreviewSymbol,
+            vm.draft.kind == .customEthCall ? nil : 12.58,
+            vm.draft.kind == .aeroRewards ? 8.95 : nil,
+            vm.draft.kind == .aeroRewards ? 24.3 : nil,
+            false,
+            .fresh,
+            false
+        )
+    }
+
+    private var defaultPreviewSymbol: String {
+        switch vm.draft.kind {
+        case .aeroRewards: return vm.draft.aeroOptions.rewardSymbol.isEmpty ? "AERO" : vm.draft.aeroOptions.rewardSymbol
+        case .tokenBalance: return vm.draft.tokenBalanceOptions.customSymbol.isEmpty ? "ETH" : vm.draft.tokenBalanceOptions.customSymbol
+        case .customEthCall: return vm.draft.customCallOptions.unitLabel
+        }
     }
 
     private var stickyStatusBarPreviewBar: some View {
@@ -1060,34 +1107,16 @@ struct MainWindowView: View {
         )
         let topPt = disp.resolvedTopFontSize()
         let botPt = disp.resolvedBottomFontSize()
+        let missingLiveUSD = sample.hasLiveSnapshot && disp.showUSDValue && sample.usd == nil && vm.draft.kind != .customEthCall
+        let activeAlert = disp.resolvedAlert(freshness: sample.freshness, outOfRange: sample.outOfRange)
 
-        let topWeight: Font.Weight
-        let botWeight: Font.Weight
-        let topOpacity: Double
-        let botOpacity: Double
-        switch rendered.layoutMode {
-        case .stackedValueDetail:
-            topWeight = topPt >= botPt ? .semibold : .medium
-            botWeight = botPt > topPt ? .semibold : .regular
-            topOpacity = (disp.dimSecondaryLine && botPt > topPt + 0.4) ? 0.65 : 1.0
-            botOpacity = (disp.dimSecondaryLine && topPt >= botPt) ? 0.62 : 1.0
-        case .stackedLabelValue:
-            topWeight = topPt > botPt + 0.4 ? .semibold : .medium
-            botWeight = .bold
-            topOpacity = (disp.dimSecondaryLine && botPt >= topPt) ? 0.68 : 1.0
-            botOpacity = (disp.dimSecondaryLine && topPt > botPt + 0.4) ? 0.62 : 1.0
-        default:
-            if topPt > botPt + 0.4 {
-                topWeight = .semibold; botWeight = .regular
-                topOpacity = 1.0; botOpacity = disp.dimSecondaryLine ? 0.62 : 1.0
-            } else if botPt > topPt + 0.4 {
-                topWeight = .regular; botWeight = .semibold
-                topOpacity = disp.dimSecondaryLine ? 0.68 : 1.0; botOpacity = 1.0
-            } else {
-                topWeight = .medium; botWeight = .medium
-                topOpacity = 1.0; botOpacity = 1.0
-            }
-        }
+        let previewImage = StatusBarRenderer.renderPreviewImage(
+            content: rendered,
+            kind: vm.draft.kind,
+            display: disp,
+            freshness: sample.freshness,
+            outOfRange: sample.outOfRange
+        )
 
         let subtitle: String = {
             var parts = [disp.layoutMode.shortName]
@@ -1095,14 +1124,49 @@ struct MainWindowView: View {
             if rendered.isStacked {
                 parts.append(disp.stackedAlignment.displayName)
                 parts.append(String(format: "上 %.1f / 下 %.1fpt", topPt, botPt))
+            } else if disp.layoutMode != .singleLine {
+                parts.append("仅单行内容（无第二行数据）")
             }
             return parts.joined(separator: " · ")
         }()
 
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("状态栏实时预览")
-                    .font(.system(size: 12, weight: .semibold))
+                HStack(spacing: 6) {
+                    Text("状态栏实时预览")
+                        .font(.system(size: 12, weight: .semibold))
+                    if let alert = activeAlert {
+                        Text(alert == .outOfRange ? "当前超区间" : (alert == .latency ? "当前延迟" : "当前异常"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(alert == .outOfRange ? Color.purple : (alert == .latency ? Color.orange : Color.red))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill((alert == .outOfRange ? Color.purple : (alert == .latency ? Color.orange : Color.red)).opacity(0.12))
+                            )
+                    }
+                    if missingLiveUSD {
+                        Button {
+                            vm.settingsTab = .pricing
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                Text("未取到美元价 · 检查②")
+                            }
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.orange.opacity(0.14))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("当前链上取价未返回美元价格，点击前往「② 价格来源」选择一键预设")
+                    }
+                }
                 Text(subtitle)
                     .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -1110,44 +1174,16 @@ struct MainWindowView: View {
 
             Spacer()
 
-            HStack(spacing: 4) {
-                if disp.iconMode == .always {
-                    Image(systemName: disp.iconStyle.sfSymbol(for: vm.draft.kind))
-                        .font(.system(size: disp.compactFont ? 11 : 12, weight: .medium))
-                }
-                if rendered.isStacked, let bottom = rendered.bottomLine {
-                    let hAlign: HorizontalAlignment = {
-                        switch disp.stackedAlignment {
-                        case .leading: return .leading
-                        case .center: return .center
-                        case .trailing: return .trailing
-                        }
-                    }()
-                    VStack(alignment: hAlign, spacing: -1.5) {
-                        Text(rendered.topLine)
-                            .font(.system(size: topPt, weight: topWeight).monospacedDigit())
-                            .opacity(topOpacity)
-                            .lineLimit(1)
-                        Text(bottom)
-                            .font(.system(size: botPt, weight: botWeight).monospacedDigit())
-                            .opacity(botOpacity)
-                            .lineLimit(1)
-                    }
-                } else if !rendered.topLine.isEmpty {
-                    Text(rendered.topLine)
-                        .font(.system(size: disp.compactFont ? 11.5 : 12.5, weight: .medium).monospacedDigit())
-                        .lineLimit(1)
-                }
-            }
-            .foregroundStyle(Color.white)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 1.0)), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
-            )
-            .help("上方固定预览栏会随下方任意外观设置实时更新")
+            Image(nsImage: previewImage)
+                .interpolation(.high)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(Color(nsColor: NSColor(calibratedWhite: 0.10, alpha: 1.0)), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                )
+                .help("与系统顶部菜单栏使用完全一致的 AppKit 渲染引擎，所见即所得")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -1801,7 +1837,14 @@ struct MainWindowView: View {
                 }
             }
 
-            Picker("价格来源方式", selection: pool.poolType) {
+            let isBaseMain = (vm.draft.kind == .aeroRewards)
+                && (vm.draft.aeroOptions.networkPreset == .baseMainnet || vm.draft.aeroOptions.networkPreset == .baseAerodromeLegacy)
+            Picker("价格来源方式", selection: Binding(
+                get: { pool.wrappedValue.poolType },
+                set: { newType in
+                    pool.wrappedValue = pool.wrappedValue.switchingPoolType(to: newType, isBaseChain: isBaseMain)
+                }
+            )) {
                 ForEach(PricePoolType.allCases) { t in
                     Text(t.displayName).tag(t)
                 }
@@ -2166,14 +2209,15 @@ struct MainWindowView: View {
         }
 
         Section {
+            Toggle("弹窗与总览显示各链三档 Claim Gas 费用", isOn: $vm.draft.statusBarDisplay.showClaimGasInPopover)
             Toggle("弹窗显示钱包地址", isOn: $vm.draft.statusBarDisplay.showAddressInPopover)
             if vm.draft.kind == .aeroRewards {
                 Toggle("弹窗与总览显示仓位 NFT ID", isOn: $vm.draft.statusBarDisplay.showPositionID)
             }
         } header: {
-            Text("④ 弹窗与总览显示（隐私控制）")
+            Text("④ 弹窗与总览显示（隐私与 Gas 估算）")
         } footer: {
-            Text("以上选项仅控制点击状态栏弹出的详情弹窗与主界面总览，不影响顶部状态栏内容；默认关闭以防截屏泄露地址与 NFT ID。")
+            Text("以上选项仅控制点击状态栏弹出的详情弹窗与主界面总览，不影响顶部状态栏内容；钱包地址与 NFT ID 默认关闭以防截屏泄露，Claim Gas 刷新间隔可在「④ 通用与策略」配置。")
                 .font(.caption2)
         }
     }
@@ -2199,6 +2243,15 @@ struct MainWindowView: View {
                 Text("30 秒").tag(30)
                 Text("60 秒").tag(60)
                 Text("5 分钟").tag(300)
+            }
+
+            Picker("Claim Gas 更新间隔", selection: $vm.draft.gasRefreshIntervalSeconds) {
+                Text("30 秒").tag(30)
+                Text("1 分钟").tag(60)
+                Text("2 分钟（推荐）").tag(120)
+                Text("5 分钟").tag(300)
+                Text("10 分钟").tag(600)
+                Text("仅手动刷新").tag(0)
             }
 
             if vm.draft.id != controller.config.activeMonitorID {

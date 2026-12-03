@@ -33,6 +33,10 @@ char *chainbar_probe_pool(const char *req_json);
 /// Caller MUST free the returned pointer with `chainbar_free_string`.
 char *chainbar_probe_base_prices(void);
 
+/// Estimates 3-tier (slow/standard/fast) claim rewards gas costs for every enabled chain.
+/// Caller MUST free the returned pointer with `chainbar_free_string`.
+char *chainbar_estimate_claim_gas(const char *req_json);
+
 /// Frees any C string allocated and returned by `chainbar_*` functions.
 void chainbar_free_string(char *ptr);
 

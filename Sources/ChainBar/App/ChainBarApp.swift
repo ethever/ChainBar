@@ -26,6 +26,11 @@ struct ChainBarMain {
             return
         }
 
+        if args.contains("--test-gas") {
+            runGasProbeCLI()
+            return
+        }
+
         if let idx = args.firstIndex(of: "--render-screenshots") {
             let outDir = (idx + 1 < args.count) ? args[idx + 1] : "docs/screenshots"
             MainActor.assumeIsolated {
@@ -130,8 +135,13 @@ struct ChainBarMain {
         let migrated = try! JSONDecoder().decode(MonitorItemConfig.self, from: legacyJSON)
         assert(migrated.rpcPool.enabledEndpoints.count == 1 && migrated.rpcPool.enabledEndpoints[0].url == "http://127.0.0.1:8545", "Legacy rpcURL migration failed")
         assert(migrated.rpcPool.requireMonotonicBlock == true && migrated.rpcPool.routingMode == .fastestKOfN, "Default RPC pool settings mismatch")
+        assert(migrated.gasRefreshIntervalSeconds == 120 && migrated.statusBarDisplay.showClaimGasInPopover == true, "Default Claim Gas config mismatch")
 
-        print("SELF_TEST_OK: \(rustResult) | Swift UI/Config/Alerts/Formatters verified")
+        // Verify safe poolType switching auto-fills valid contracts & tokens (prevents silent nil USD)
+        let switchedQuoter = OnChainPricePoolConfig.ethereumUniswapV4xAeroUSDC().switchingPoolType(to: .slipstreamQuoter, isBaseChain: false)
+        assert(switchedQuoter.poolType == .slipstreamQuoter && EVMAddressValidator.isValid(switchedQuoter.tokenInAddress) && EVMAddressValidator.isValid(switchedQuoter.tokenOutAddress) && switchedQuoter.useIndependentRPC, "switchingPoolType(.slipstreamQuoter) failed")
+
+        print("SELF_TEST_OK: \(rustResult) | Swift UI/Config/Alerts/Gas/Formatters verified")
     }
 
     // MARK: - Headless One-Shot Verification CLI (Full + Lightweight Multicall3 comparison)
@@ -293,6 +303,47 @@ struct ChainBarMain {
         }
         sem.wait()
     }
+
+    private static func runGasProbeCLI() {
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            let cfg = ConfigStore.load()
+            var item = cfg.activeMonitor
+            // Also include a Base source if user currently has only ETH configured, to exercise multi-chain gas estimation
+            if item.kind == .aeroRewards && !item.aeroOptions.extraSources.contains(where: { $0.enabled && $0.networkPreset == .baseMainnet }) {
+                var baseSrc = AeroChainSource.presetBaseAerodrome(accountAddress: item.accountAddress)
+                baseSrc.label = "Base"
+                item.aeroOptions.extraSources.append(baseSrc)
+            }
+            let t0 = Date()
+            do {
+                let report = try await RustCoreBridge.estimateClaimGas(config: item)
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                print("=== Per-Chain 3-Tier Claim Gas Probe (Rust+Alloy · \(ms)ms · \(report.chains.count) chains) ===")
+                for c in report.chains {
+                    if let err = c.error {
+                        print("  [\(c.chainLabel)] ERROR: \(err)")
+                        continue
+                    }
+                    let srcTag = c.isEstimatedFallback ? "估算" : "实测"
+                    let ethPx = c.nativePriceUSD.map { String(format: "$%.2f", $0) } ?? "N/A"
+                    let l1Tag = c.l1DataFeeEth > 0 ? String(format: " · L1=%.8f %@", c.l1DataFeeEth, c.nativeSymbol) : ""
+                    print("  [\(c.chainLabel)] Chain \(c.chainID) · #\(c.blockNumber) · \(c.usedRPCLabel) · \(srcTag) \(c.gasUnits) gas (\(c.txCount) tx) · baseFee=\(NumberFormatterUtil.formatGwei(c.baseFeeGwei)) Gwei · \(c.nativeSymbol)=\(ethPx)\(l1Tag)")
+                    for t in [c.slow, c.standard, c.fast] {
+                        let usd = t.usdCost.map { NumberFormatterUtil.formatGasUSD($0) } ?? "N/A"
+                        print("     \(t.label): \(usd) (\(NumberFormatterUtil.formatGwei(t.totalFeeGwei)) Gwei · \(String(format: "%.6f", t.ethCost)) \(c.nativeSymbol))")
+                    }
+                }
+                fflush(stdout)
+                exit(0)
+            } catch {
+                fputs("ERROR: \(error.localizedDescription)\n", stderr)
+                fflush(stderr)
+                exit(1)
+            }
+        }
+        sem.wait()
+    }
 }
 
 @MainActor
@@ -360,60 +411,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         guard let button = statusItem?.button else { return }
 
         let alert = display.resolvedAlert(freshness: freshness, outOfRange: rangeWarning)
-        let hasAlert = (alert != nil)
-        let shouldShowIcon: Bool
-        switch display.iconMode {
-        case .always: shouldShowIcon = true
-        case .warningsOnly: shouldShowIcon = hasAlert
-        case .hidden: shouldShowIcon = false
-        }
-
         if let alert {
             button.toolTip = "\(controller.activeMonitor.name) · \(alert.tooltipHint)"
         } else {
             button.toolTip = controller.activeMonitor.name
         }
 
-        let resolvedIcon: (image: NSImage, isTinted: Bool)? = {
-            guard shouldShowIcon else { return nil }
-            let symbolName: String
-            let tintColor: NSColor?
-            if let alert {
-                symbolName = alert.sfSymbolName
-                switch alert {
-                case .critical: tintColor = .systemRed
-                case .latency: tintColor = .systemYellow
-                case .outOfRange: tintColor = .systemPurple
-                }
-            } else {
-                symbolName = display.iconStyle.sfSymbol(for: controller.activeMonitor.kind)
-                tintColor = nil
-            }
+        let resolvedIcon = StatusBarRenderer.resolveIcon(
+            kind: controller.activeMonitor.kind,
+            display: display,
+            freshness: freshness,
+            outOfRange: rangeWarning,
+            forDarkPreview: false
+        )
 
-            let ptSize: CGFloat = display.compactFont ? 11.0 : 12.0
-            let symbolConfig = NSImage.SymbolConfiguration(pointSize: ptSize, weight: .medium)
-            guard let baseImg = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ChainBar")?.withSymbolConfiguration(symbolConfig) else {
-                return nil
-            }
-            if let tintColor {
-                let tinted = baseImg.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tintColor])) ?? baseImg
-                tinted.isTemplate = false
-                return (tinted, true)
-            } else {
-                baseImg.isTemplate = true
-                return (baseImg, false)
-            }
-        }()
-
-        // 2-row stacked compact layout (renders crisp template/adaptive NSImage matching native macOS menu bar)
+        // 2-row stacked compact layout (shared StatusBarRenderer guarantees pixel-identical preview & status bar)
         if content.isStacked, let bottomLine = content.bottomLine {
-            let stackedImg = renderStackedStatusBarImage(
+            let stackedImg = StatusBarRenderer.renderStackedImage(
                 topLine: content.topLine,
                 bottomLine: bottomLine,
                 layoutMode: content.layoutMode,
                 display: display,
                 leadingIcon: resolvedIcon?.image,
-                isTintedAlert: resolvedIcon?.isTinted ?? false
+                isTintedAlert: resolvedIcon?.isTinted ?? false,
+                forDarkPreview: false
             )
             button.attributedTitle = NSAttributedString()
             button.imagePosition = .imageOnly
@@ -424,143 +445,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         // Single-line layout
         button.imagePosition = .imageLeading
         button.image = resolvedIcon?.image
-
-        let fontSize: CGFloat = display.compactFont ? 11.5 : 12.5
-        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
-        let kern: CGFloat = display.compactFont ? -0.2 : 0.0
-        let text = content.topLine
-        let titleString = (resolvedIcon != nil && !text.isEmpty) ? (display.compactFont ? " \(text)" : " \(text)") : text
-        button.attributedTitle = NSAttributedString(
-            string: titleString,
-            attributes: [.font: font, .kern: kern]
+        button.attributedTitle = StatusBarRenderer.singleLineAttributedTitle(
+            text: content.topLine,
+            hasLeadingIcon: resolvedIcon != nil,
+            display: display
         )
-    }
-
-    private func renderStackedStatusBarImage(
-        topLine: String,
-        bottomLine: String,
-        layoutMode: StatusBarLayoutMode,
-        display: StatusBarDisplayOptions,
-        leadingIcon: NSImage?,
-        isTintedAlert: Bool
-    ) -> NSImage {
-        let topPt = CGFloat(display.resolvedTopFontSize())
-        let botPt = CGFloat(display.resolvedBottomFontSize())
-
-        let topWeight: NSFont.Weight
-        let botWeight: NSFont.Weight
-        let topAlpha: CGFloat
-        let botAlpha: CGFloat
-
-        switch layoutMode {
-        case .stackedValueDetail:
-            topWeight = topPt >= botPt ? .semibold : .medium
-            botWeight = botPt > topPt ? .semibold : .regular
-            topAlpha = (display.dimSecondaryLine && botPt > topPt + 0.4) ? 0.65 : 1.0
-            botAlpha = (display.dimSecondaryLine && topPt >= botPt) ? 0.62 : 1.0
-        case .stackedLabelValue:
-            topWeight = topPt > botPt + 0.4 ? .semibold : .medium
-            botWeight = .bold
-            topAlpha = (display.dimSecondaryLine && botPt >= topPt) ? 0.68 : 1.0
-            botAlpha = (display.dimSecondaryLine && topPt > botPt + 0.4) ? 0.62 : 1.0
-        default: // .stackedEqual
-            if topPt > botPt + 0.4 {
-                topWeight = .semibold
-                botWeight = .regular
-                topAlpha = 1.0
-                botAlpha = display.dimSecondaryLine ? 0.62 : 1.0
-            } else if botPt > topPt + 0.4 {
-                topWeight = .regular
-                botWeight = .semibold
-                topAlpha = display.dimSecondaryLine ? 0.68 : 1.0
-                botAlpha = 1.0
-            } else {
-                topWeight = .medium
-                botWeight = .medium
-                topAlpha = 1.0
-                botAlpha = 1.0
-            }
-        }
-
-        let topFont = NSFont.monospacedDigitSystemFont(ofSize: topPt, weight: topWeight)
-        let botFont = NSFont.monospacedDigitSystemFont(ofSize: botPt, weight: botWeight)
-
-        let totalH: CGFloat = 22.0
-        // Exact cap-height & descender centering so any custom top/bottom font pair (6.5–13.5pt)
-        // stays vertically centered inside the 22pt macOS menu bar with zero clipping or overlap.
-        let topCap = max(4.5, topFont.capHeight)
-        let botCap = max(4.5, botFont.capHeight)
-        let gap = max(1.2, min(2.3, (totalH - topCap - botCap) * 0.26))
-        let visualStackH = topCap + gap + botCap
-        let botBaselineY = max(2.2, (totalH - visualStackH) / 2.0)
-        let topBaselineY = botBaselineY + botCap + gap
-        let botY = botBaselineY + botFont.descender
-        let topY = topBaselineY + topFont.descender
-
-        let kern: CGFloat = display.compactFont ? -0.25 : -0.1
-        let topMeasure = NSAttributedString(string: topLine, attributes: [.font: topFont, .kern: kern]).size()
-        let botMeasure = NSAttributedString(string: bottomLine, attributes: [.font: botFont, .kern: kern]).size()
-
-        let textBlockW = ceil(max(topMeasure.width, botMeasure.width))
-        let iconW: CGFloat = (leadingIcon != nil) ? 13.0 : 0.0
-        let iconGap: CGFloat = (leadingIcon != nil) ? 3.5 : 0.0
-        let padH: CGFloat = 1.0
-        let totalW = max(12.0, padH + iconW + iconGap + textBlockW + padH)
-
-        let alignment = display.stackedAlignment
-        let drawIcon: NSImage? = {
-            guard let leadingIcon else { return nil }
-            if isTintedAlert { return leadingIcon }
-            let blackSymbol = leadingIcon.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.black])) ?? leadingIcon
-            blackSymbol.isTemplate = false
-            return blackSymbol
-        }()
-
-        let img = NSImage(size: NSSize(width: totalW, height: totalH), flipped: false) { _ in
-            let baseColor: NSColor = isTintedAlert ? .labelColor : .black
-
-            if let icon = drawIcon {
-                let iconSz = icon.size
-                let drawH = min(13.0, iconSz.height > 0 ? iconSz.height : 12.0)
-                let drawW = iconSz.height > 0 ? (iconSz.width / iconSz.height) * drawH : 12.0
-                let iconRect = NSRect(
-                    x: padH + (iconW - drawW) / 2.0,
-                    y: (totalH - drawH) / 2.0,
-                    width: drawW,
-                    height: drawH
-                )
-                icon.draw(in: iconRect)
-            }
-
-            let textOriginX = padH + iconW + iconGap
-            func alignedX(for width: CGFloat) -> CGFloat {
-                switch alignment {
-                case .leading: return textOriginX
-                case .center: return textOriginX + (textBlockW - width) / 2.0
-                case .trailing: return textOriginX + (textBlockW - width)
-                }
-            }
-
-            let topAttrs: [NSAttributedString.Key: Any] = [
-                .font: topFont,
-                .foregroundColor: baseColor.withAlphaComponent(topAlpha),
-                .kern: kern
-            ]
-            let botAttrs: [NSAttributedString.Key: Any] = [
-                .font: botFont,
-                .foregroundColor: baseColor.withAlphaComponent(botAlpha),
-                .kern: kern
-            ]
-
-            NSAttributedString(string: topLine, attributes: topAttrs)
-                .draw(at: NSPoint(x: alignedX(for: topMeasure.width), y: topY))
-            NSAttributedString(string: bottomLine, attributes: botAttrs)
-                .draw(at: NSPoint(x: alignedX(for: botMeasure.width), y: botY))
-
-            return true
-        }
-        img.isTemplate = !isTintedAlert
-        return img
     }
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {

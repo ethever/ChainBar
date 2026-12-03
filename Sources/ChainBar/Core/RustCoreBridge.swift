@@ -108,6 +108,47 @@ enum RustCoreBridge {
         let multicall3Address: String
     }
 
+    private struct EstimateClaimGasRequestDto: Encodable {
+        let kind: String
+        let accountAddress: String
+        let rpcPool: RPCPoolConfig
+        let multicall3Address: String
+        let aeroSources: [AeroChainSource]
+    }
+
+    private struct GasTierQuoteDto: Decodable {
+        let label: String
+        let totalFeeGwei: Double
+        let priorityFeeGwei: Double
+        let ethCost: Double
+        let usdCost: Double?
+    }
+
+    private struct ChainClaimGasDto: Decodable {
+        let sourceID: String
+        let chainID: UInt64
+        let chainLabel: String
+        let nativeSymbol: String
+        let updatedAtUnix: Double
+        let blockNumber: UInt64
+        let usedRPCLabel: String
+        let gasUnits: UInt64
+        let txCount: Int
+        let isEstimatedFallback: Bool
+        let baseFeeGwei: Double
+        let l1DataFeeEth: Double
+        let nativePriceUSD: Double?
+        let slow: GasTierQuoteDto
+        let standard: GasTierQuoteDto
+        let fast: GasTierQuoteDto
+        let error: String?
+    }
+
+    private struct ClaimGasReportDto: Decodable {
+        let updatedAtUnix: Double
+        let chains: [ChainClaimGasDto]
+    }
+
     private struct ChainSourceHeadDto: Decodable {
         let sourceID: String
         let label: String
@@ -489,6 +530,52 @@ enum RustCoreBridge {
                 winnerLabel: dto.winnerLabel,
                 latencyMs: dto.latencyMs,
                 entries: dto.entries.map { BasePriceProbeEntry(label: $0.label, priceUSD: $0.priceUSD) }
+            )
+        }.value
+    }
+
+    static func estimateClaimGas(config: MonitorItemConfig) async throws -> ClaimGasReport {
+        let req = EstimateClaimGasRequestDto(
+            kind: config.kind.rawValue,
+            accountAddress: config.accountAddress,
+            rpcPool: config.rpcPool,
+            multicall3Address: config.multicall3Address,
+            aeroSources: config.kind == .aeroRewards ? config.resolvedAeroSources() : []
+        )
+        return try await Task.detached(priority: .utility) {
+            let dto: ClaimGasReportDto = try invokeJSON(req) { chainbar_estimate_claim_gas($0) }
+            func mapTier(_ t: GasTierQuoteDto) -> GasTierQuote {
+                GasTierQuote(
+                    label: t.label,
+                    totalFeeGwei: t.totalFeeGwei,
+                    priorityFeeGwei: t.priorityFeeGwei,
+                    ethCost: t.ethCost,
+                    usdCost: t.usdCost
+                )
+            }
+            return ClaimGasReport(
+                updatedAt: Date(timeIntervalSince1970: dto.updatedAtUnix),
+                chains: dto.chains.map { c in
+                    ChainClaimGas(
+                        sourceID: c.sourceID,
+                        chainID: c.chainID,
+                        chainLabel: c.chainLabel,
+                        nativeSymbol: c.nativeSymbol,
+                        updatedAt: Date(timeIntervalSince1970: c.updatedAtUnix),
+                        blockNumber: c.blockNumber,
+                        usedRPCLabel: c.usedRPCLabel,
+                        gasUnits: c.gasUnits,
+                        txCount: c.txCount,
+                        isEstimatedFallback: c.isEstimatedFallback,
+                        baseFeeGwei: c.baseFeeGwei,
+                        l1DataFeeEth: c.l1DataFeeEth,
+                        nativePriceUSD: c.nativePriceUSD,
+                        slow: mapTier(c.slow),
+                        standard: mapTier(c.standard),
+                        fast: mapTier(c.fast),
+                        error: c.error
+                    )
+                }
             )
         }.value
     }

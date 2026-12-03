@@ -61,7 +61,7 @@ enum ScreenshotRenderer {
         let dashRep = captureSwiftUIView(
             dashView,
             fixedWidth: 880,
-            fixedHeight: 848,
+            fixedHeight: 1030,
             appearance: lightAppearance,
             includeWindowToolbarChrome: true
         )
@@ -325,6 +325,49 @@ enum ScreenshotRenderer {
         )
 
         controller.state = MonitorLoadState.loaded(snap)
+        controller.claimGasReport = ClaimGasReport(
+            updatedAt: now.addingTimeInterval(-18),
+            chains: [
+                ChainClaimGas(
+                    sourceID: aeroID.uuidString,
+                    chainID: 1,
+                    chainLabel: "ETH",
+                    nativeSymbol: "ETH",
+                    updatedAt: now.addingTimeInterval(-18),
+                    blockNumber: 26513816,
+                    usedRPCLabel: ep1.displayLabel,
+                    gasUnits: 364_970,
+                    txCount: 1,
+                    isEstimatedFallback: false,
+                    baseFeeGwei: 0.33,
+                    l1DataFeeEth: 0,
+                    nativePriceUSD: 1650.48,
+                    slow: GasTierQuote(label: "慢", totalFeeGwei: 0.34, priorityFeeGwei: 0.01, ethCost: 0.000124, usdCost: 0.20),
+                    standard: GasTierQuote(label: "中", totalFeeGwei: 0.45, priorityFeeGwei: 0.12, ethCost: 0.000164, usdCost: 0.27),
+                    fast: GasTierQuote(label: "快", totalFeeGwei: 1.37, priorityFeeGwei: 1.00, ethCost: 0.000500, usdCost: 0.83),
+                    error: nil
+                ),
+                ChainClaimGas(
+                    sourceID: baseSource.id.uuidString,
+                    chainID: 8453,
+                    chainLabel: "Base",
+                    nativeSymbol: "ETH",
+                    updatedAt: now.addingTimeInterval(-18),
+                    blockNumber: 38129402,
+                    usedRPCLabel: "Base PublicNode",
+                    gasUnits: 318_400,
+                    txCount: 1,
+                    isEstimatedFallback: false,
+                    baseFeeGwei: 0.005,
+                    l1DataFeeEth: 0.000000004,
+                    nativePriceUSD: 1650.48,
+                    slow: GasTierQuote(label: "慢", totalFeeGwei: 0.0055, priorityFeeGwei: 0.0005, ethCost: 0.00000175, usdCost: 0.0029),
+                    standard: GasTierQuote(label: "中", totalFeeGwei: 0.006, priorityFeeGwei: 0.001, ethCost: 0.00000191, usdCost: 0.0032),
+                    fast: GasTierQuote(label: "快", totalFeeGwei: 0.011, priorityFeeGwei: 0.0054, ethCost: 0.00000350, usdCost: 0.0058),
+                    error: nil
+                )
+            ]
+        )
         return (controller, endpoints)
     }
 

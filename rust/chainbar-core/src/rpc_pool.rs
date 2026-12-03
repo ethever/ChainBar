@@ -72,7 +72,7 @@ fn shared_http_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
-                .user_agent("ChainBar/0.3.0")
+                .user_agent("ChainBar/0.4.0")
                 .pool_max_idle_per_host(6)
                 .tcp_nodelay(true)
                 .connect_timeout(Duration::from_secs(12))
@@ -126,6 +126,39 @@ impl AlloyRpcClient {
             .await
             .map_err(|_| format!("余额请求超时（>{}s）", self.timeout.as_secs()))?
             .map_err(|e| format!("eth_getBalance 失败：{}", e))
+    }
+
+    pub async fn estimate_gas(&self, from: Address, to: Address, data: Vec<u8>) -> Result<u64, String> {
+        let tx = TransactionRequest::default()
+            .from(from)
+            .to(to)
+            .input(data.into());
+        tokio::time::timeout(self.timeout, self.provider.estimate_gas(tx))
+            .await
+            .map_err(|_| format!("eth_estimateGas 超时（>{}s）", self.timeout.as_secs()))?
+            .map_err(|e| format!("eth_estimateGas 失败：{}", e))
+    }
+
+    pub async fn fee_history(
+        &self,
+        block_count: u64,
+        percentiles: &[f64],
+    ) -> Result<alloy::rpc::types::FeeHistory, String> {
+        tokio::time::timeout(
+            self.timeout,
+            self.provider
+                .get_fee_history(block_count, BlockNumberOrTag::Latest, percentiles),
+        )
+        .await
+        .map_err(|_| format!("eth_feeHistory 超时（>{}s）", self.timeout.as_secs()))?
+        .map_err(|e| format!("eth_feeHistory 失败：{}", e))
+    }
+
+    pub async fn gas_price(&self) -> Result<u128, String> {
+        tokio::time::timeout(self.timeout, self.provider.get_gas_price())
+            .await
+            .map_err(|_| format!("eth_gasPrice 超时（>{}s）", self.timeout.as_secs()))?
+            .map_err(|e| format!("eth_gasPrice 失败：{}", e))
     }
 
     /// Executes head introspection + all sub-calls atomically via Multicall3.aggregate3

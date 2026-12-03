@@ -54,6 +54,18 @@ sol! {
         function earned(address account, uint256 tokenId) external view returns (uint256);
     }
 
+    interface ICLGaugeClaim {
+        function claimEmissions(address account, address recipient, uint256[] calldata tokenIds) external;
+    }
+
+    interface ICLGaugeLegacyClaim {
+        function getReward(uint256 tokenId) external;
+    }
+
+    interface IOpGasPriceOracle {
+        function getL1Fee(bytes calldata data) external view returns (uint256);
+    }
+
     interface INonfungiblePositionManager {
         function positions(uint256 tokenId) external view returns (
             uint96 nonce,

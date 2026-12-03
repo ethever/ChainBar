@@ -515,6 +515,58 @@ struct OnChainPricePoolConfig: Codable, Equatable, Sendable {
         )
     }
 
+    /// Switches `poolType` safely: if the current contract / tokenIn / tokenOut fields belong to another
+    /// pool type or are empty, automatically fills the canonical working preset so pricing never silently breaks.
+    func switchingPoolType(to newType: PricePoolType, isBaseChain: Bool) -> OnChainPricePoolConfig {
+        guard newType != poolType else { return self }
+        if newType == .disabled {
+            var copy = self
+            copy.poolType = .disabled
+            return copy
+        }
+        switch newType {
+        case .slipstreamQuoter:
+            let hasValidQuoterTokens = EVMAddressValidator.isValid(tokenInAddress)
+                && EVMAddressValidator.isValid(tokenOutAddress)
+            if hasValidQuoterTokens && poolOrStateViewAddress.caseInsensitiveCompare(Self.baseSlipstreamQuoterV2) == .orderedSame {
+                var copy = self
+                copy.poolType = .slipstreamQuoter
+                return copy
+            }
+            return Self.baseAerodromeSlipstreamQuoterAeroUSDC(
+                tickSpacing: quoterTickSpacing > 0 ? quoterTickSpacing : 100,
+                quoteInputAmount: quoteInputAmount > 0 ? quoteInputAmount : 1.0,
+                crossChain: !isBaseChain
+            )
+        case .aerodromeV2Quote:
+            let hasValidTokens = EVMAddressValidator.isValid(tokenInAddress)
+            if hasValidTokens && poolOrStateViewAddress.caseInsensitiveCompare(Self.baseAerodromeV2AeroUSDC) == .orderedSame {
+                var copy = self
+                copy.poolType = .aerodromeV2Quote
+                return copy
+            }
+            return Self.baseAerodromeV2QuoteAeroUSDC(
+                quoteInputAmount: quoteInputAmount > 0 ? quoteInputAmount : 1.0,
+                crossChain: !isBaseChain
+            )
+        case .uniswapV4:
+            if EVMAddressValidator.isValid(poolOrStateViewAddress) && v4PoolID.count == 66 {
+                var copy = self
+                copy.poolType = .uniswapV4
+                return copy
+            }
+            return Self.ethereumUniswapV4xAeroUSDC()
+        case .uniswapV3OrCL:
+            return isBaseChain ? Self.baseAerodromeCLSpotAeroUSDC(crossChain: false) : Self.ethereumAeroCLxAeroUSDT()
+        case .uniswapV2:
+            return Self.baseAerodromeAeroUSDC()
+        case .disabled:
+            var copy = self
+            copy.poolType = .disabled
+            return copy
+        }
+    }
+
     func effectiveInputAmount(forActualBalance actualBalance: Double?) -> Double {
         let fallback = quoteInputAmount > 0 ? quoteInputAmount : 1.0
         switch quoteInputMode {
@@ -759,6 +811,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
     var showAPR: Bool = false
     var showAddressInPopover: Bool = false
     var showPositionID: Bool = false
+    var showClaimGasInPopover: Bool = true
 
     init() {}
 
@@ -786,6 +839,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         showAPR = try c.decodeIfPresent(Bool.self, forKey: .showAPR) ?? false
         showAddressInPopover = try c.decodeIfPresent(Bool.self, forKey: .showAddressInPopover) ?? false
         showPositionID = try c.decodeIfPresent(Bool.self, forKey: .showPositionID) ?? false
+        showClaimGasInPopover = try c.decodeIfPresent(Bool.self, forKey: .showClaimGasInPopover) ?? true
     }
 
     func resolvedAlert(freshness: FreshnessLevel, outOfRange: Bool) -> StatusBarAlertKind? {
@@ -1391,6 +1445,8 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
     var multicall3Address: String
     var accountAddress: String
     var refreshIntervalSeconds: Int
+    /// Claim Rewards 三档 Gas 费用独立刷新间隔（秒），0 表示仅手动刷新；默认 120 秒
+    var gasRefreshIntervalSeconds: Int
     var statusBarDisplay: StatusBarDisplayOptions
 
     var aeroOptions: AeroTemplateOptions
@@ -1401,7 +1457,7 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, kind, rpcPool, multicall3Address, accountAddress
-        case refreshIntervalSeconds, statusBarDisplay
+        case refreshIntervalSeconds, gasRefreshIntervalSeconds, statusBarDisplay
         case rpcURL, statusBarFormat, statusBarPrefix // Backward-compatible legacy migration keys
         case aeroOptions, tokenBalanceOptions, customCallOptions
     }
@@ -1414,6 +1470,7 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
         multicall3Address: String,
         accountAddress: String,
         refreshIntervalSeconds: Int,
+        gasRefreshIntervalSeconds: Int = 120,
         statusBarDisplay: StatusBarDisplayOptions,
         aeroOptions: AeroTemplateOptions,
         tokenBalanceOptions: TokenBalanceOptions,
@@ -1426,6 +1483,7 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
         self.multicall3Address = multicall3Address
         self.accountAddress = accountAddress
         self.refreshIntervalSeconds = refreshIntervalSeconds
+        self.gasRefreshIntervalSeconds = gasRefreshIntervalSeconds
         self.statusBarDisplay = statusBarDisplay
         self.aeroOptions = aeroOptions
         self.tokenBalanceOptions = tokenBalanceOptions
@@ -1455,6 +1513,7 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
         multicall3Address = (try? c.decode(String.self, forKey: .multicall3Address)) ?? Self.canonicalMulticall3
         accountAddress = try c.decode(String.self, forKey: .accountAddress)
         refreshIntervalSeconds = (try? c.decode(Int.self, forKey: .refreshIntervalSeconds)) ?? 15
+        gasRefreshIntervalSeconds = (try? c.decode(Int.self, forKey: .gasRefreshIntervalSeconds)) ?? 120
 
         if let display = try? c.decode(StatusBarDisplayOptions.self, forKey: .statusBarDisplay) {
             statusBarDisplay = display
@@ -1487,6 +1546,7 @@ struct MonitorItemConfig: Codable, Identifiable, Equatable, Sendable {
         try c.encode(multicall3Address, forKey: .multicall3Address)
         try c.encode(accountAddress, forKey: .accountAddress)
         try c.encode(refreshIntervalSeconds, forKey: .refreshIntervalSeconds)
+        try c.encode(gasRefreshIntervalSeconds, forKey: .gasRefreshIntervalSeconds)
         try c.encode(statusBarDisplay, forKey: .statusBarDisplay)
         try c.encode(aeroOptions, forKey: .aeroOptions)
         try c.encode(tokenBalanceOptions, forKey: .tokenBalanceOptions)

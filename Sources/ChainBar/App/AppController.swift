@@ -59,6 +59,8 @@ final class AppController: ObservableObject {
     @Published var config: AppConfig
     @Published var state: MonitorLoadState = .idle
     @Published var isRefreshing: Bool = false
+    @Published var claimGasReport: ClaimGasReport? = nil
+    @Published var isRefreshingGas: Bool = false
     @Published var lastFetchWasLightweight: Bool = false
     @Published var staleSkipNote: String? = nil
     @Published var launchAtLoginEnabled: Bool = false
@@ -68,6 +70,8 @@ final class AppController: ObservableObject {
 
     private var pollTask: Task<Void, Never>?
     private var fetchTask: Task<Void, Never>?
+    private var gasPollTask: Task<Void, Never>?
+    private var gasFetchTask: Task<Void, Never>?
     private var isPausedForPower: Bool = false
     private var activeSurfaceCount: Int = 0
     private var lastFullRefreshAt: Date = .distantPast
@@ -83,6 +87,8 @@ final class AppController: ObservableObject {
     func shutdown() {
         pollTask?.cancel()
         fetchTask?.cancel()
+        gasPollTask?.cancel()
+        gasFetchTask?.cancel()
         let nc = NSWorkspace.shared.notificationCenter
         for obs in powerObservers {
             nc.removeObserver(obs)
@@ -97,12 +103,24 @@ final class AppController: ObservableObject {
     func start() {
         refreshNow(mode: .full, forceDiscovery: true)
         restartPollingLoop()
+        if activeMonitor.statusBarDisplay.showClaimGasInPopover {
+            refreshGasNow(force: false)
+        }
+        restartGasPollingLoop()
     }
 
     func surfaceDidOpen() {
         activeSurfaceCount += 1
         if Date().timeIntervalSince(lastFullRefreshAt) > 10 || state.latestSnapshot == nil {
             refreshNow(mode: .full, forceDiscovery: false)
+        }
+        if activeMonitor.statusBarDisplay.showClaimGasInPopover {
+            let gasInterval = activeMonitor.gasRefreshIntervalSeconds
+            if claimGasReport == nil {
+                refreshGasNow(force: false)
+            } else if gasInterval > 0, let report = claimGasReport, report.updateAgeSeconds() >= gasInterval {
+                refreshGasNow(force: false)
+            }
         }
     }
 
@@ -115,9 +133,14 @@ final class AppController: ObservableObject {
         config.activeMonitorID = id
         ConfigStore.save(config)
         state = .loading
+        claimGasReport = nil
         notifyStatusBar()
         refreshNow(mode: .full, forceDiscovery: true)
         restartPollingLoop()
+        if activeMonitor.statusBarDisplay.showClaimGasInPopover {
+            refreshGasNow(force: true)
+        }
+        restartGasPollingLoop()
     }
 
     func saveMonitor(_ item: MonitorItemConfig, makeActive: Bool = false) {
@@ -159,6 +182,20 @@ final class AppController: ObservableObject {
             if oldActive.refreshIntervalSeconds != item.refreshIntervalSeconds || makeActive {
                 restartPollingLoop()
             }
+            let gasConfigChanged = queryTargetChanged
+                || oldActive.rpcPool != item.rpcPool
+                || oldActive.gasRefreshIntervalSeconds != item.gasRefreshIntervalSeconds
+                || oldActive.statusBarDisplay.showClaimGasInPopover != item.statusBarDisplay.showClaimGasInPopover
+                || makeActive
+            if gasConfigChanged {
+                if queryTargetChanged {
+                    claimGasReport = nil
+                }
+                if item.statusBarDisplay.showClaimGasInPopover {
+                    refreshGasNow(force: true)
+                }
+                restartGasPollingLoop()
+            }
         }
     }
 
@@ -189,8 +226,34 @@ final class AppController: ObservableObject {
         }
         ConfigStore.save(config)
         state = .loading
+        claimGasReport = nil
         refreshNow(mode: .full, forceDiscovery: true)
         restartPollingLoop()
+        if activeMonitor.statusBarDisplay.showClaimGasInPopover {
+            refreshGasNow(force: true)
+        }
+        restartGasPollingLoop()
+    }
+
+    func refreshGasNow(force: Bool = false) {
+        let monitor = activeMonitor
+        guard force || monitor.statusBarDisplay.showClaimGasInPopover else { return }
+        gasFetchTask?.cancel()
+        isRefreshingGas = true
+        gasFetchTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let report = try await RustCoreBridge.estimateClaimGas(config: monitor)
+                guard !Task.isCancelled else { return }
+                guard self.activeMonitor.id == monitor.id else { return }
+                self.claimGasReport = report
+                self.isRefreshingGas = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                guard self.activeMonitor.id == monitor.id else { return }
+                self.isRefreshingGas = false
+            }
+        }
     }
 
     func refreshNow(mode: FetchMode? = nil, forceDiscovery: Bool = false) {
@@ -334,6 +397,18 @@ final class AppController: ObservableObject {
             let idPrefix = showPosID ? "#\(pos.tokenID) " : ""
             lines.append("\(chainPrefix)\(idPrefix)\(pos.token0Symbol)/\(pos.token1Symbol) (tickSpacing \(pos.tickSpacing), \(status)): 流动性 \(liq), 待领 \(NumberFormatterUtil.formatToken(pos.earnedReward))")
         }
+        if let gasReport = claimGasReport, !gasReport.chains.isEmpty {
+            let gasLines = gasReport.chains.compactMap { c -> String? in
+                guard c.error == nil else { return nil }
+                let s = c.slow.usdCost.map { NumberFormatterUtil.formatGasUSD($0) } ?? "\(NumberFormatterUtil.formatGwei(c.slow.totalFeeGwei))g"
+                let m = c.standard.usdCost.map { NumberFormatterUtil.formatGasUSD($0) } ?? "\(NumberFormatterUtil.formatGwei(c.standard.totalFeeGwei))g"
+                let f = c.fast.usdCost.map { NumberFormatterUtil.formatGasUSD($0) } ?? "\(NumberFormatterUtil.formatGwei(c.fast.totalFeeGwei))g"
+                return "[\(c.chainLabel)] 慢 \(s) / 中 \(m) / 快 \(f)"
+            }
+            if !gasLines.isEmpty {
+                lines.append("Claim Gas: \(gasLines.joined(separator: " · "))")
+            }
+        }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(lines.joined(separator: "\n"), forType: .string)
@@ -374,6 +449,25 @@ final class AppController: ObservableObject {
         }
     }
 
+    private func restartGasPollingLoop() {
+        gasPollTask?.cancel()
+        let monitor = activeMonitor
+        guard monitor.statusBarDisplay.showClaimGasInPopover,
+              monitor.gasRefreshIntervalSeconds > 0 else {
+            return
+        }
+        let interval = max(30, monitor.gasRefreshIntervalSeconds)
+        gasPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(5))
+                guard !Task.isCancelled, let self else { break }
+                if !self.isPausedForPower && self.activeMonitor.statusBarDisplay.showClaimGasInPopover {
+                    self.refreshGasNow(force: false)
+                }
+            }
+        }
+    }
+
     private func observePowerEvents() {
         let nc = NSWorkspace.shared.notificationCenter
         let pauseNames: [Notification.Name] = [
@@ -390,6 +484,7 @@ final class AppController: ObservableObject {
                     Task { @MainActor in
                         self?.isPausedForPower = true
                         self?.fetchTask?.cancel()
+                        self?.gasFetchTask?.cancel()
                     }
                 }
             )
@@ -403,6 +498,10 @@ final class AppController: ObservableObject {
                         self.isPausedForPower = false
                         if wasPaused {
                             self.refreshNow(mode: nil, forceDiscovery: false)
+                            if self.activeMonitor.statusBarDisplay.showClaimGasInPopover,
+                               self.activeMonitor.gasRefreshIntervalSeconds > 0 {
+                                self.refreshGasNow(force: false)
+                            }
                         }
                     }
                 }

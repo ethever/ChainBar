@@ -164,6 +164,245 @@ struct PositionRangeTrack: View {
     }
 }
 
+/// Per-chain 3-tier (慢/中/快) Claim Rewards Gas Estimator card with live relative update age.
+struct ClaimGasSectionView: View {
+    @ObservedObject var controller: AppController
+    let compact: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "fuelpump.fill")
+                        .font(.system(size: compact ? 10.5 : 11.5))
+                        .foregroundStyle(.secondary)
+                    Text("Claim Gas 估算")
+                        .font(.system(size: compact ? 11.5 : 13, weight: .semibold))
+                        .foregroundStyle(compact ? .secondary : .primary)
+
+                    Spacer()
+
+                    if let report = controller.claimGasReport {
+                        let age = report.updateAgeSeconds(at: context.date)
+                        Text("\(NumberFormatterUtil.formatRelativeAge(age))更新")
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    } else if controller.isRefreshingGas {
+                        Text("估算中…")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    Button {
+                        controller.refreshGasNow(force: true)
+                    } label: {
+                        Group {
+                            if controller.isRefreshingGas {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isRefreshingGas)
+                    .help(refreshTooltip)
+                }
+
+                if let report = controller.claimGasReport, !report.chains.isEmpty {
+                    VStack(alignment: .leading, spacing: compact ? 7 : 10) {
+                        ForEach(report.chains) { chain in
+                            chainGasRow(chain, now: context.date)
+                        }
+                    }
+                } else if controller.isRefreshingGas {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在通过各链节点估算 Claim Gas（慢 / 中 / 快）…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                } else {
+                    HStack {
+                        Text("暂无 Gas 估算数据")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Button("立即估算") {
+                            controller.refreshGasNow(force: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+        }
+    }
+
+    private var refreshTooltip: String {
+        let interval = controller.activeMonitor.gasRefreshIntervalSeconds
+        if interval <= 0 {
+            return "立即刷新各链 Claim Gas（当前为仅手动刷新）"
+        } else if interval < 60 {
+            return "立即刷新各链 Claim Gas（每 \(interval) 秒自动更新）"
+        } else {
+            return "立即刷新各链 Claim Gas（每 \(interval / 60) 分钟自动更新）"
+        }
+    }
+
+    @ViewBuilder
+    private func chainGasRow(_ chain: ChainClaimGas, now: Date) -> some View {
+        if let err = chain.error {
+            HStack(spacing: 6) {
+                chainBadge(chain.chainLabel)
+                Text("估算失败：\(err)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .help(err)
+        } else {
+            VStack(alignment: .leading, spacing: compact ? 4 : 6) {
+                HStack(spacing: 6) {
+                    chainBadge(chain.chainLabel)
+
+                    let prefix = chain.isEstimatedFallback ? "估算 " : ""
+                    let txSuffix = chain.txCount > 1 ? " · \(chain.txCount)笔" : ""
+                    Text("\(prefix)\(NumberFormatterUtil.formatGasUnits(chain.gasUnits)) gas\(txSuffix)")
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+
+                    if !compact {
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.quaternary)
+                        Text("Base \(NumberFormatterUtil.formatGwei(chain.baseFeeGwei)) Gwei")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                        if chain.l1DataFeeEth > 0 {
+                            Text("· 含 L1 数据费")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Spacer()
+
+                    if !compact {
+                        let age = chain.updateAgeSeconds(at: now)
+                        Text("\(NumberFormatterUtil.formatRelativeAge(age)) · \(chain.usedRPCLabel)")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                HStack(spacing: compact ? 5 : 8) {
+                    tierPill(tier: chain.slow, accent: .green, nativeSymbol: chain.nativeSymbol)
+                    tierPill(tier: chain.standard, accent: .blue, nativeSymbol: chain.nativeSymbol)
+                    tierPill(tier: chain.fast, accent: .orange, nativeSymbol: chain.nativeSymbol)
+                }
+            }
+            .help(chainTooltip(chain, at: now))
+        }
+    }
+
+    private func chainBadge(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+            )
+    }
+
+    private func tierPill(tier: GasTierQuote, accent: Color, nativeSymbol: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 5, height: 5)
+                Text(tier.label)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 2)
+                if let usd = tier.usdCost {
+                    Text(NumberFormatterUtil.formatGasUSD(usd))
+                        .font(.system(size: compact ? 11.5 : 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                } else {
+                    Text(String(format: "%.5f", tier.ethCost))
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 3) {
+                Text("\(NumberFormatterUtil.formatGwei(tier.totalFeeGwei)) Gwei")
+                    .font(.system(size: 9.5).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                if !compact {
+                    Spacer(minLength: 2)
+                    let ethStr = tier.ethCost >= 0.0001
+                        ? String(format: "%.5f", tier.ethCost)
+                        : String(format: "%.6f", tier.ethCost)
+                    Text("\(ethStr) \(nativeSymbol)")
+                        .font(.system(size: 9.5).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.horizontal, compact ? 6 : 9)
+        .padding(.vertical, compact ? 5 : 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private func chainTooltip(_ c: ChainClaimGas, at now: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        let age = c.updateAgeSeconds(at: now)
+        let mode = c.isEstimatedFallback ? "默认估算（无锁定仓位或 estimateGas 回退）" : "链上 eth_estimateGas 实测"
+        var lines: [String] = [
+            "[\(c.chainLabel)] Claim Rewards Gas 估算（Chain \(c.chainID) · #\(c.blockNumber)）",
+            "消耗：\(c.gasUnits) gas（\(c.txCount) 笔交易 · \(mode)）",
+            "BaseFee：\(NumberFormatterUtil.formatGwei(c.baseFeeGwei)) Gwei" + (c.nativePriceUSD.map { String(format: " · %@ 链上价 $%.2f", c.nativeSymbol, $0) } ?? "")
+        ]
+        if c.l1DataFeeEth > 0 {
+            let l1Usd = c.nativePriceUSD.map { " (\((NumberFormatterUtil.formatGasUSD(c.l1DataFeeEth * $0))))" } ?? ""
+            lines.append(String(format: "L1 数据费：%.7f %@%@", c.l1DataFeeEth, c.nativeSymbol, l1Usd))
+        }
+        for t in [c.slow, c.standard, c.fast] {
+            let usd = t.usdCost.map { NumberFormatterUtil.formatGasUSD($0) } ?? "-"
+            lines.append("• \(t.label)：\(usd)（\(NumberFormatterUtil.formatGwei(t.totalFeeGwei)) Gwei · \(String(format: "%.6f", t.ethCost)) \(c.nativeSymbol)）")
+        }
+        lines.append("更新时间：\(f.string(from: c.updatedAt))（\(NumberFormatterUtil.formatRelativeAge(age))）· 节点 \(c.usedRPCLabel)")
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct PopoverView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var viewModel: PopoverViewModel
@@ -369,6 +608,14 @@ struct PopoverView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
+                    }
+
+                    // Per-Chain 3-Tier Claim Gas Estimator (Issue #2)
+                    if controller.activeMonitor.statusBarDisplay.showClaimGasInPopover {
+                        Divider().padding(.horizontal, 16)
+                        ClaimGasSectionView(controller: controller, compact: true)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
                     }
 
                     if let note = snap.note {

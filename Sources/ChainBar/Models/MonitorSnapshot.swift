@@ -172,6 +172,49 @@ struct KeyMetric: Identifiable, Equatable, Sendable {
     let secondary: String?
 }
 
+struct GasTierQuote: Equatable, Sendable {
+    let label: String
+    let totalFeeGwei: Double
+    let priorityFeeGwei: Double
+    let ethCost: Double
+    let usdCost: Double?
+}
+
+struct ChainClaimGas: Identifiable, Equatable, Sendable {
+    let sourceID: String
+    let chainID: UInt64
+    let chainLabel: String
+    let nativeSymbol: String
+    let updatedAt: Date
+    let blockNumber: UInt64
+    let usedRPCLabel: String
+    let gasUnits: UInt64
+    let txCount: Int
+    let isEstimatedFallback: Bool
+    let baseFeeGwei: Double
+    let l1DataFeeEth: Double
+    let nativePriceUSD: Double?
+    let slow: GasTierQuote
+    let standard: GasTierQuote
+    let fast: GasTierQuote
+    let error: String?
+
+    var id: String { "\(sourceID)-\(chainID)" }
+
+    func updateAgeSeconds(at now: Date = Date()) -> Int {
+        max(0, Int(now.timeIntervalSince(updatedAt)))
+    }
+}
+
+struct ClaimGasReport: Equatable, Sendable {
+    let updatedAt: Date
+    let chains: [ChainClaimGas]
+
+    func updateAgeSeconds(at now: Date = Date()) -> Int {
+        max(0, Int(now.timeIntervalSince(updatedAt)))
+    }
+}
+
 struct MonitorSnapshot: Equatable, Sendable {
     let monitorID: UUID
     let fetchedAt: Date
@@ -379,6 +422,44 @@ enum NumberFormatterUtil {
         } else {
             return String(format: "$%.4f", value)
         }
+    }
+
+    static func formatGasUSD(_ value: Double) -> String {
+        let absVal = abs(value)
+        if absVal >= 10 {
+            return String(format: "$%.1f", value)
+        } else if absVal >= 0.01 {
+            return String(format: "$%.2f", value)
+        } else if absVal >= 0.001 {
+            return String(format: "$%.3f", value)
+        } else if absVal > 0 {
+            return "<$0.001"
+        } else {
+            return "$0.00"
+        }
+    }
+
+    static func formatGwei(_ gwei: Double) -> String {
+        if gwei >= 100 {
+            return String(format: "%.0f", gwei)
+        } else if gwei >= 10 {
+            return String(format: "%.1f", gwei)
+        } else if gwei >= 0.1 {
+            return String(format: "%.2f", gwei)
+        } else if gwei >= 0.001 {
+            return String(format: "%.3f", gwei)
+        } else {
+            return String(format: "%.4f", gwei)
+        }
+    }
+
+    static func formatGasUnits(_ units: UInt64) -> String {
+        if units >= 1_000_000 {
+            return String(format: "%.2fM", Double(units) / 1_000_000.0)
+        } else if units >= 1_000 {
+            return String(format: "%.0fk", Double(units) / 1_000.0)
+        }
+        return "\(units)"
     }
 
     static func formatRelativeAge(_ seconds: Int) -> String {

@@ -1,4 +1,5 @@
 pub mod contracts;
+pub mod gas;
 pub mod pricing;
 pub mod providers;
 pub mod rpc_pool;
@@ -6,18 +7,21 @@ pub mod types;
 
 use crate::contracts::{
     scale_amount_to_u256, selector_from_signature_or_hex, u256_to_f64, ICLFactory, ICLGaugeBase,
-    ICLGaugeEarnedArray, ICLGaugeEarnedDirect, ICLGaugeEarnedSingle, IERC20, IMulticall3,
-    INonfungiblePositionManager, ISlipstreamQuoterV2, IUniswapV2Pair, IUniswapV4StateView,
+    ICLGaugeClaim, ICLGaugeEarnedArray, ICLGaugeEarnedDirect, ICLGaugeEarnedSingle,
+    ICLGaugeLegacyClaim, IERC20, IMulticall3, INonfungiblePositionManager, IOpGasPriceOracle,
+    ISlipstreamQuoterV2, IUniswapV2Pair, IUniswapV4StateView,
 };
+use crate::gas::{compute_three_tier_fees_wei, estimate_claim_gas_report};
 use crate::pricing::{build_price_pool_call, decode_price_pool_usd, probe_base_prices_live};
 use crate::providers::{discover_staked_positions, fetch_snapshot};
 use crate::rpc_pool::{
     is_block_acceptable, plan_waves, probe_all_enabled, probe_endpoint, ChainHeadInfo, RpcPoolError,
 };
 use crate::types::{
-    DiscoverPositionsRequest, FetchSnapshotRequest, FfiEnvelope, PricePoolDto,
-    ProbeEndpointRequest, ProbePoolRequest, RpcEndpointDto, BASE_AERODROME_V2_AERO_USDC,
-    BASE_AERO_ADDRESS, BASE_SLIPSTREAM_QUOTER_V2, BASE_USDC_ADDRESS, CANONICAL_MULTICALL3,
+    DiscoverPositionsRequest, EstimateClaimGasRequest, FetchSnapshotRequest, FfiEnvelope,
+    PricePoolDto, ProbeEndpointRequest, ProbePoolRequest, RpcEndpointDto,
+    BASE_AERODROME_V2_AERO_USDC, BASE_AERO_ADDRESS, BASE_SLIPSTREAM_QUOTER_V2, BASE_USDC_ADDRESS,
+    CANONICAL_MULTICALL3,
 };
 use alloy::primitives::{Bytes, U256};
 use alloy::sol_types::SolCall;
@@ -94,6 +98,12 @@ pub fn run_core_self_test() -> Result<String, String> {
             ISlipstreamQuoterV2::quoteExactInputSingleCall::SELECTOR,
         ),
         ("getAmountOut(uint256,address)", IUniswapV2Pair::getAmountOutCall::SELECTOR),
+        (
+            "claimEmissions(address,address,uint256[])",
+            ICLGaugeClaim::claimEmissionsCall::SELECTOR,
+        ),
+        ("getReward(uint256)", ICLGaugeLegacyClaim::getRewardCall::SELECTOR),
+        ("getL1Fee(bytes)", IOpGasPriceOracle::getL1FeeCall::SELECTOR),
     ];
 
     for (sig, sol_sel) in cases {
@@ -236,8 +246,22 @@ pub fn run_core_self_test() -> Result<String, String> {
         return Err(format!("K-of-N wave shape mismatch: {:?}", shapes));
     }
 
+    // Verify 3-tier EIP-1559 gas ordering (slow <= standard <= fast) & claimEmissions selector
+    if ICLGaugeClaim::claimEmissionsCall::SELECTOR != [0x09, 0x90, 0x24, 0x77] {
+        return Err("Aero claimEmissions selector != 0x09902477".into());
+    }
+    let (s_tot, _, m_tot, _, f_tot, _) = compute_three_tier_fees_wei(
+        300_000_000.0,
+        vec![10_000_000.0, 20_000_000.0, 15_000_000.0],
+        vec![100_000_000.0, 120_000_000.0, 150_000_000.0],
+        vec![500_000_000.0, 1_000_000_000.0, 800_000_000.0],
+    );
+    if !(s_tot <= m_tot && m_tot <= f_tot && s_tot > 300_000_000.0) {
+        return Err(format!("3-tier gas math invalid: {}, {}, {}", s_tot, m_tot, f_tot));
+    }
+
     Ok(format!(
-        "RUST_ALLOY_CORE_OK (v{} · Alloy 1.x): {} sol! selectors, U256 scaling, V4 (${:.4}), QuoterV2 (${:.4}), K-of-N waves & strict monotonic guard verified",
+        "RUST_ALLOY_CORE_OK (v{} · Alloy 1.x): {} sol! selectors, U256 scaling, V4 (${:.4}), QuoterV2 (${:.4}), 3-tier Claim Gas & strict monotonic guard verified",
         env!("CARGO_PKG_VERSION"),
         cases.len(),
         decoded_v4,
@@ -333,6 +357,23 @@ pub unsafe extern "C" fn chainbar_probe_base_prices() -> *mut c_char {
     match res {
         Ok(resp) => to_c_json(&FfiEnvelope::success(resp)),
         Err(e) => to_c_json(&FfiEnvelope::<()>::err("rpc_error", e)),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn chainbar_estimate_claim_gas(req_json: *const c_char) -> *mut c_char {
+    let raw = match parse_c_str(req_json) {
+        Ok(s) => s,
+        Err(e) => return to_c_json(&FfiEnvelope::<()>::err("invalid_input", e)),
+    };
+    let req: EstimateClaimGasRequest = match serde_json::from_str(raw) {
+        Ok(r) => r,
+        Err(e) => return to_c_json(&FfiEnvelope::<()>::err("invalid_input", format!("JSON 解析失败：{}", e))),
+    };
+    let res = runtime().block_on(estimate_claim_gas_report(req));
+    match res {
+        Ok(report) => to_c_json(&FfiEnvelope::success(report)),
+        Err(err) => to_c_json(&map_pool_err::<()>(err)),
     }
 }
 

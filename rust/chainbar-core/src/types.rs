@@ -383,6 +383,63 @@ pub struct ProbePoolRequest {
     pub multicall3_address: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EstimateClaimGasRequest {
+    pub kind: String,
+    #[serde(default)]
+    pub account_address: String,
+    pub rpc_pool: RpcPoolDto,
+    #[serde(default = "default_mc3")]
+    pub multicall3_address: String,
+    #[serde(default)]
+    pub aero_sources: Vec<AeroChainSourceDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GasTierQuoteDto {
+    pub label: String,
+    pub total_fee_gwei: f64,
+    pub priority_fee_gwei: f64,
+    pub eth_cost: f64,
+    #[serde(rename = "usdCost")]
+    pub usd_cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChainClaimGasDto {
+    #[serde(rename = "sourceID")]
+    pub source_id: String,
+    #[serde(rename = "chainID")]
+    pub chain_id: u64,
+    pub chain_label: String,
+    pub native_symbol: String,
+    pub updated_at_unix: f64,
+    pub block_number: u64,
+    #[serde(rename = "usedRPCLabel")]
+    pub used_rpc_label: String,
+    pub gas_units: u64,
+    pub tx_count: usize,
+    pub is_estimated_fallback: bool,
+    pub base_fee_gwei: f64,
+    pub l1_data_fee_eth: f64,
+    #[serde(rename = "nativePriceUSD")]
+    pub native_price_usd: Option<f64>,
+    pub slow: GasTierQuoteDto,
+    pub standard: GasTierQuoteDto,
+    pub fast: GasTierQuoteDto,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimGasReportDto {
+    pub updated_at_unix: f64,
+    pub chains: Vec<ChainClaimGasDto>,
+}
+
 // MARK: - FFI Response DTOs (1:1 with Swift MonitorSnapshot.swift)
 
 #[derive(Debug, Clone, Serialize)]

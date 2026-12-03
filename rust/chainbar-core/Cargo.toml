@@ -1,6 +1,6 @@
 [package]
 name = "chainbar-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Rust + Alloy EVM on-chain engine for ChainBar macOS menu bar monitor"

@@ -19,6 +19,7 @@
 
 ## 核心特性
 
+- **按链三档 Claim Gas 实时估算（慢 / 中 / 快）**：通过 Rust + Alloy 并发调用每条已启用链的 `eth_estimateGas`（针对 Aero `claimEmissions` / 旧版 Aerodrome `getReward` 真实测算 Gas 消耗）、`eth_feeHistory`（近 10 区块 `P10 / P50 / P90` 中位数）、OP Stack L1 数据费（`GasPriceOracle.getL1Fee`）与链上 ETH/USDC 池汇率，在弹窗与总览逐链展示慢/中/快三档美元与 Gwei 成本，独立刷新间隔可配置（默认 2 分钟，支持 30s–10m 或仅手动），实时显示「多久前更新」。
 - **配置期扫描 + 运行期零全厂扫描**：点击「扫描链上仓位」仅在配置页执行一次全厂扫描并将勾选的 `(tokenID, pool, gauge)` 持久化锁定到 `config.json`；运行期（启动、轮询、开弹窗、点刷新）直连已锁定仓位发起单次极简 Multicall3，彻底告别重复扫描数百个池子。
 - **可视化数据流向图 + 4 分组清晰配置页**：配置页拆分为 **① 仓位与链 → ② 价格来源 → ③ 外观与弹窗 | ④ 通用与策略** 四个独立标签页，顶部置顶实时预览条 + 交互式数据流向图，将「③ 状态栏数值内容」与「④ 弹窗与总览显示（隐私控制）」清晰分离。
 - **100% Multicall3 原子聚合查询**：单次 `eth_call` (`0xcA11bde05977b3631167028862bE2a173976CA11`) 同步获取 `blockNumber`、`blockTimestamp`、`chainId`、Aero 质押奖励与链上稳定币池价格（若节点所在链未部署 Multicall3 自动优雅回退）。
@@ -54,16 +55,17 @@ brew uninstall --cask chainbar
 
 ```bash
 cargo test --manifest-path rust/chainbar-core/Cargo.toml   # Rust + Alloy 核心单元测试
-./build-app.sh --version 0.3.0 --zip                       # 编译 Rust 静态库 + Swift 壳并打包 Release zip + SHA256
+./build-app.sh --version 0.4.0 --zip                       # 编译 Rust 静态库 + Swift 壳并打包 Release zip + SHA256
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --self-test
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --test-base-price
+./dist/ChainBar.app/Contents/MacOS/ChainBar --test-gas
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --once
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --render-screenshots docs/screenshots
 ```
 
 ### 自动发版（GitHub Actions）
 
-推送 `v*` 标签（如 `git tag v0.3.0 && git push origin v0.3.0`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动运行 `cargo test`、编译 Rust + Swift 混合单二进制、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
+推送 `v*` 标签（如 `git tag v0.4.0 && git push origin v0.4.0`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动运行 `cargo test`、编译 Rust + Swift 混合单二进制、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
 
 ## License
 
