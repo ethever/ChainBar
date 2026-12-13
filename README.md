@@ -27,11 +27,11 @@
 - **跨链纯链上取价 & QuoterV2 真实 Swap 询价（零外部 API）**：支持跨链配置独立 RPC 节点（例如主仓位在 Ethereum，价格直连 Base Aerodrome 深度池），支持 Uniswap V4 / CL 现货池以及 **Aerodrome Slipstream `QuoterV2.quoteExactInputSingle`** / **V2 `getAmountOut`** 真实 Swap 模拟询价，可指定固定询价输入（默认 `1 AERO` 单价）或按当前待领余额 `N` 计算真实滑点价。
 - **多 RPC 节点池与竞速策略**：每个监控项支持配置多个 RPC URL（可单独启用/禁用、单点及一键测速），内置 5 种访问模式（随机选 K/N 竞速取最快、全节点竞速、按序主备故障转移、随机单节点、轮询均衡），竞速模式下收到首个有效响应即刻取消其余请求。
 - **区块号严格单调递增保护**：默认仅采用 `blockNumber > 本地最新区块` 的返回（本地无记录时视为 `0`），防止延迟极低但卡块的节点抢先返回 `== 本地块号` 并取消其他更新鲜的竞速节点；支持一键重置水位。
-- **状态栏小图标按颜色表达状态（不替换额外图标）**：始终保留你在外观里选定的状态栏小图标（如小猫 `cat.fill` / 星芒 / 菱形等），直接用图标颜色清晰区分运行状态：
+- **整个状态栏小组件按字体颜色表达状态（绝不弹出额外图标）**：所有运行状态直接通过整个状态栏小组件的文字/前景色清晰表达，图标仅为纯美观装饰项（隐藏图标也能一眼看清状态）：
   - **默认自适应单色**：同步正常且在区间内
-  - **红色**：RPC 断开或区块滞后超过 60s
-  - **黄色**：节点延迟（20–60s）或部分链同步异常
-  - **紫色**：LP 仓位超出价格区间（可在「外观与弹窗」独立开关）
+  - **红色文字**：RPC 断开或区块滞后超过 60s
+  - **黄色文字**：节点延迟（20–60s）或部分链同步异常
+  - **紫色文字**：LP 仓位超出价格区间（可在「外观与弹窗」独立开关）
 - **状态栏双层上大下小 + 小猫图标 + 自由混搭 + 置顶实时预览**：支持单行、双层上大下小、双层等大、双层上小下大四种布局与上下行独立字号微调，内置原生 SF Symbol 小猫图标 (`cat.fill` / `cat`)；弹窗与总览默认隐藏钱包地址与 NFT ID，所有设置自动原子持久化至 `~/Library/Application Support/ChainBar/config.json`。
 - **低资源节能**：后台仅发单次轻量 Multicall3，关闭主界面自动最小化到状态栏并释放视图树内存，系统休眠/显示器熄屏自动暂停轮询。
 
@@ -56,7 +56,7 @@ brew uninstall --cask chainbar
 
 ```bash
 cargo test --manifest-path rust/chainbar-core/Cargo.toml   # Rust + Alloy 核心单元测试
-./build-app.sh --version 0.4.1 --zip                       # 编译 Rust 静态库 + Swift 壳并打包 Release zip + SHA256
+./build-app.sh --version 0.4.2 --zip                       # 编译 Rust 静态库 + Swift 壳并打包 Release zip + SHA256
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --self-test
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --test-base-price
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --test-gas
@@ -66,7 +66,7 @@ cargo test --manifest-path rust/chainbar-core/Cargo.toml   # Rust + Alloy 核心
 
 ### 自动发版（GitHub Actions）
 
-推送 `v*` 标签（如 `git tag v0.4.1 && git push origin v0.4.1`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动运行 `cargo test`、编译 Rust + Swift 混合单二进制、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
+推送 `v*` 标签（如 `git tag v0.4.2 && git push origin v0.4.2`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动运行 `cargo test`、编译 Rust + Swift 混合单二进制、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
 
 ## License
 

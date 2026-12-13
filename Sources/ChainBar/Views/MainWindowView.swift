@@ -2094,58 +2094,63 @@ struct MainWindowView: View {
             }
         }
 
-        Section("② 图标、前缀与告警提示") {
-            Picker("前置图标", selection: $vm.draft.statusBarDisplay.iconMode) {
-                ForEach(StatusBarIconMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
+        Section("② 状态字体颜色、装饰图标与前缀") {
+            // Visual text-color legend showing how the entire status bar widget's font color communicates state
+            HStack(spacing: 10) {
+                Text("状态字体颜色")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                HStack(spacing: 3) {
+                    Text("31.4")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.primary)
+                    Text("正常")
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 3) {
+                    Text("31.4")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.red)
+                    Text("断开/>60s")
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 3) {
+                    Text("31.4")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.orange)
+                    Text("延迟20–60s")
+                        .foregroundStyle(.secondary)
+                }
+                if vm.draft.kind == .aeroRewards {
+                    HStack(spacing: 3) {
+                        Text("31.4")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(disp.showOutOfRangeWarning ? Color.purple : Color.secondary)
+                        Text(disp.showOutOfRangeWarning ? "超区间" : "超区间(关)")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
+            .font(.system(size: 11).monospacedDigit())
 
-            if disp.iconMode != .hidden {
-                Picker("状态栏图标样式", selection: $vm.draft.statusBarDisplay.iconStyle) {
+            if vm.draft.kind == .aeroRewards {
+                Toggle("仓位超出区间时将状态栏文字变紫提醒", isOn: $vm.draft.statusBarDisplay.showOutOfRangeWarning)
+            }
+
+            Toggle("显示装饰图标（纯美观，不代表状态）", isOn: Binding(
+                get: { disp.iconMode == .always },
+                set: { vm.draft.statusBarDisplay.iconMode = $0 ? .always : .hidden }
+            ))
+
+            if disp.iconMode == .always {
+                Picker("装饰图标样式", selection: $vm.draft.statusBarDisplay.iconStyle) {
                     ForEach(StatusBarIconStyle.allCases) { style in
                         Label(style.displayName, systemImage: style.sfSymbol(for: vm.draft.kind))
                             .tag(style)
                     }
                 }
             }
-
-            if vm.draft.kind == .aeroRewards {
-                Toggle("仓位超出区间时将状态栏图标变紫提醒", isOn: $vm.draft.statusBarDisplay.showOutOfRangeWarning)
-            }
-
-            // Visual icon-color legend using the user's chosen status bar icon (Issue #12)
-            let chosenSymbol = disp.iconStyle.sfSymbol(for: vm.draft.kind)
-            HStack(spacing: 10) {
-                Text("图标颜色")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                HStack(spacing: 3) {
-                    Image(systemName: chosenSymbol)
-                        .foregroundStyle(.primary)
-                    Text("正常")
-                }
-                HStack(spacing: 3) {
-                    Image(systemName: chosenSymbol)
-                        .foregroundStyle(.red)
-                    Text("断开 / >60s")
-                }
-                HStack(spacing: 3) {
-                    Image(systemName: chosenSymbol)
-                        .foregroundStyle(.yellow)
-                    Text("延迟 20–60s")
-                }
-                if vm.draft.kind == .aeroRewards {
-                    HStack(spacing: 3) {
-                        Image(systemName: chosenSymbol)
-                            .foregroundStyle(disp.showOutOfRangeWarning ? Color.purple : Color.secondary)
-                        Text(disp.showOutOfRangeWarning ? "超出区间" : "超出区间(已关)")
-                            .foregroundStyle(disp.showOutOfRangeWarning ? Color.primary : Color.secondary)
-                    }
-                }
-            }
-            .font(.system(size: 11))
 
             TextField("自定义前缀（留空不显示）", text: $vm.draft.statusBarDisplay.prefix, prompt: Text("例如 Aero / ◆"))
         }

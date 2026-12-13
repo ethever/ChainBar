@@ -521,10 +521,7 @@ final class AppController: ObservableObject {
             onStatusBarUpdate?(content, fresh, snap.statusBarBadgeWarning, display)
         case .failed(_, let last):
             if let last {
-                var content = last.renderedStatusBarContent(using: display)
-                if !content.isStacked && display.iconMode == .hidden {
-                    content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "\(content.topLine) !", bottomLine: nil)
-                }
+                let content = last.renderedStatusBarContent(using: display)
                 onStatusBarUpdate?(content, .critical, true, display)
             } else {
                 let content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "RPC 断开", bottomLine: nil)

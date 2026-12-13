@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 /// Single source of truth for rendering ChainBar's macOS menu bar item (both the live `NSStatusBarButton`
-/// and the Settings sticky preview bar), ensuring pixel-identical typography, kerning, alignment, and icons.
+/// and the Settings sticky preview bar), ensuring pixel-identical typography, kerning, alignment, and state colors.
 @MainActor
 enum StatusBarRenderer {
     struct ResolvedIcon {
@@ -10,24 +10,26 @@ enum StatusBarRenderer {
         let isTinted: Bool
     }
 
+    /// Adaptive high-contrast yellow/amber so status text stays legible on both dark and light macOS menu bars.
+    static let latencyTintColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return .systemYellow
+        }
+        return NSColor(calibratedRed: 0.78, green: 0.50, blue: 0.0, alpha: 1.0)
+    }
+
+    /// The icon is purely cosmetic (controlled solely by the user's `iconMode` & `iconStyle`);
+    /// alerts never pop up or swap icons.
     static func resolvedSymbolName(
         kind: TemplateKind,
-        display: StatusBarDisplayOptions,
-        freshness: FreshnessLevel,
-        outOfRange: Bool
+        display: StatusBarDisplayOptions
     ) -> String? {
-        let alert = display.resolvedAlert(freshness: freshness, outOfRange: outOfRange)
-        let shouldShowIcon: Bool
-        switch display.iconMode {
-        case .always: shouldShowIcon = true
-        case .warningsOnly: shouldShowIcon = (alert != nil)
-        case .hidden: shouldShowIcon = false
-        }
-        guard shouldShowIcon else { return nil }
-        // Always keep the user's chosen status bar icon; communicate state via icon color (Issue #12).
+        guard display.iconMode == .always else { return nil }
         return display.iconStyle.sfSymbol(for: kind)
     }
 
+    /// State is communicated strictly via the foreground color of the entire status bar widget
+    /// (text + optional cosmetic icon): default adaptive color when healthy, red/yellow/purple on alert.
     static func resolvedAlertTintColor(
         display: StatusBarDisplayOptions,
         freshness: FreshnessLevel,
@@ -38,7 +40,7 @@ enum StatusBarRenderer {
         }
         switch alert {
         case .critical: return .systemRed
-        case .latency: return .systemYellow
+        case .latency: return latencyTintColor
         case .outOfRange: return .systemPurple
         }
     }
@@ -46,23 +48,12 @@ enum StatusBarRenderer {
     static func resolveIcon(
         kind: TemplateKind,
         display: StatusBarDisplayOptions,
-        freshness: FreshnessLevel,
-        outOfRange: Bool,
+        alertTintColor: NSColor?,
         forDarkPreview: Bool = false
     ) -> ResolvedIcon? {
-        guard let symbolName = resolvedSymbolName(
-            kind: kind,
-            display: display,
-            freshness: freshness,
-            outOfRange: outOfRange
-        ) else {
+        guard let symbolName = resolvedSymbolName(kind: kind, display: display) else {
             return nil
         }
-        let tintColor = resolvedAlertTintColor(
-            display: display,
-            freshness: freshness,
-            outOfRange: outOfRange
-        )
 
         let ptSize: CGFloat = display.compactFont ? 11.0 : 12.0
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: ptSize, weight: .medium)
@@ -71,7 +62,7 @@ enum StatusBarRenderer {
             return nil
         }
 
-        if let tintColor {
+        if let tintColor = alertTintColor {
             let tinted = baseImg.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [tintColor])) ?? baseImg
             tinted.isTemplate = false
             return ResolvedIcon(image: tinted, isTinted: true)
@@ -88,16 +79,21 @@ enum StatusBarRenderer {
     static func singleLineAttributedTitle(
         text: String,
         hasLeadingIcon: Bool,
-        display: StatusBarDisplayOptions
+        display: StatusBarDisplayOptions,
+        foregroundColor: NSColor? = nil
     ) -> NSAttributedString {
         let fontSize: CGFloat = display.compactFont ? 11.5 : 12.5
         let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
         let kern: CGFloat = display.compactFont ? -0.2 : 0.0
         let titleString = (hasLeadingIcon && !text.isEmpty) ? " \(text)" : text
-        return NSAttributedString(
-            string: titleString,
-            attributes: [.font: font, .kern: kern]
-        )
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .kern: kern
+        ]
+        if let foregroundColor {
+            attrs[.foregroundColor] = foregroundColor
+        }
+        return NSAttributedString(string: titleString, attributes: attrs)
     }
 
     static func renderStackedImage(
@@ -106,7 +102,7 @@ enum StatusBarRenderer {
         layoutMode: StatusBarLayoutMode,
         display: StatusBarDisplayOptions,
         leadingIcon: NSImage?,
-        isTintedAlert: Bool,
+        alertTintColor: NSColor?,
         forDarkPreview: Bool = false
     ) -> NSImage {
         let topPt = CGFloat(display.resolvedTopFontSize())
@@ -171,20 +167,24 @@ enum StatusBarRenderer {
         let totalW = max(12.0, padH + iconW + iconGap + textBlockW + padH)
 
         let alignment = display.stackedAlignment
+        let hasAlertColor = (alertTintColor != nil)
         let drawIcon: NSImage? = {
             guard let leadingIcon else { return nil }
-            if isTintedAlert || forDarkPreview { return leadingIcon }
+            if hasAlertColor || forDarkPreview { return leadingIcon }
             let blackSymbol = leadingIcon.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.black])) ?? leadingIcon
             blackSymbol.isTemplate = false
             return blackSymbol
         }()
 
         let img = NSImage(size: NSSize(width: totalW, height: totalH), flipped: false) { _ in
+            // Entire widget foreground (both rows of text + optional cosmetic icon) adopts the state color!
             let baseColor: NSColor
-            if forDarkPreview {
+            if let alertTintColor {
+                baseColor = alertTintColor
+            } else if forDarkPreview {
                 baseColor = .white
             } else {
-                baseColor = isTintedAlert ? .labelColor : .black
+                baseColor = .black
             }
 
             if let icon = drawIcon {
@@ -227,7 +227,7 @@ enum StatusBarRenderer {
 
             return true
         }
-        img.isTemplate = (!isTintedAlert && !forDarkPreview)
+        img.isTemplate = (!hasAlertColor && !forDarkPreview)
         return img
     }
 
@@ -238,11 +238,20 @@ enum StatusBarRenderer {
         freshness: FreshnessLevel,
         outOfRange: Bool
     ) -> NSImage {
+        let alertColor = resolvedAlertTintColor(
+            display: display,
+            freshness: freshness,
+            outOfRange: outOfRange
+        )
+        // Preview capsule always has a dark menu bar backdrop, so resolve dynamic colors in darkAqua
+        let previewColor: NSColor? = alertColor.map { color in
+            if color == latencyTintColor { return .systemYellow }
+            return color
+        }
         let resolvedIcon = resolveIcon(
             kind: kind,
             display: display,
-            freshness: freshness,
-            outOfRange: outOfRange,
+            alertTintColor: previewColor,
             forDarkPreview: true
         )
 
@@ -253,7 +262,7 @@ enum StatusBarRenderer {
                 layoutMode: content.layoutMode,
                 display: display,
                 leadingIcon: resolvedIcon?.image,
-                isTintedAlert: resolvedIcon?.isTinted ?? false,
+                alertTintColor: previewColor,
                 forDarkPreview: true
             )
         }
@@ -265,7 +274,7 @@ enum StatusBarRenderer {
         let text = content.topLine
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: NSColor.white,
+            .foregroundColor: previewColor ?? NSColor.white,
             .kern: kern
         ]
         let textSize = NSAttributedString(string: text, attributes: attrs).size()

@@ -615,16 +615,25 @@ struct OnChainPricePoolConfig: Codable, Equatable, Sendable {
 
 enum StatusBarIconMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case always = "always"
-    case warningsOnly = "warnings_only"
     case hidden = "hidden"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .always: return "始终显示图标"
-        case .warningsOnly: return "仅异常 / 超区间时显示"
-        case .hidden: return "完全隐藏图标"
+        case .always: return "显示装饰图标"
+        case .hidden: return "隐藏图标（仅文字）"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "hidden"
+        switch raw {
+        case "always":
+            self = .always
+        default:
+            // Legacy "warnings_only" migrates cleanly to .hidden: state is now shown via text color, not pop-up icons
+            self = .hidden
         }
     }
 }
@@ -738,11 +747,11 @@ enum StatusBarStackedAlignment: String, Codable, CaseIterable, Identifiable, Sen
 }
 
 enum StatusBarAlertKind: Equatable, Sendable {
-    /// RPC 断开或区块严重滞后（>60s）— 状态栏小图标变红
+    /// RPC 断开或区块严重滞后（>60s）— 状态栏小组件文字变红
     case critical
-    /// 区块/节点延迟（20–60s）或部分链同步异常 — 状态栏小图标变黄
+    /// 区块/节点延迟（20–60s）或部分链同步异常 — 状态栏小组件文字变黄
     case latency
-    /// LP 仓位超出设定价格区间（受 showOutOfRangeWarning 开关控制）— 状态栏小图标变紫
+    /// LP 仓位超出设定价格区间（受 showOutOfRangeWarning 开关控制）— 状态栏小组件文字变紫
     case outOfRange
 
     var colorLabel: String {
@@ -792,7 +801,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
     var iconMode: StatusBarIconMode = .always
     var iconStyle: StatusBarIconStyle = .templateDefault
-    /// 是否在 LP 超出区间时将状态栏小图标染为紫色提醒（关闭后超区间不变色，仅保留 RPC 延迟/断连染色）
+    /// 是否在 LP 超出区间时将状态栏文字染为紫色提醒（关闭后超区间不变色，仅保留 RPC 延迟/断连染色）
     var showOutOfRangeWarning: Bool = true
     var prefix: String = ""
 
@@ -892,7 +901,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         o.topFontSize = 11.2
         o.bottomFontSize = 8.0
         o.dimSecondaryLine = true
-        o.iconMode = .warningsOnly
+        o.iconMode = .hidden
         o.showTokenAmount = true
         o.showTokenSymbol = false
         o.showUSDValue = true
@@ -908,7 +917,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         o.layoutMode = .stackedEqual
         o.compactFont = true
         o.stackedAlignment = .trailing
-        o.iconMode = .warningsOnly
+        o.iconMode = .hidden
         o.showTokenSymbol = false
         o.showDollarSign = false
         o.tokenDecimals = 2
@@ -921,7 +930,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         o.layoutMode = .stackedLabelValue
         o.compactFont = false
         o.stackedAlignment = .center
-        o.iconMode = .warningsOnly
+        o.iconMode = .hidden
         o.showTokenSymbol = true
         o.showUSDValue = false
         o.tokenDecimals = 2
@@ -932,7 +941,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
         var o = StatusBarDisplayOptions()
         o.layoutMode = .singleLine
         o.compactFont = true
-        o.iconMode = .warningsOnly
+        o.iconMode = .hidden
         o.showTokenSymbol = false
         o.tokenDecimals = 2
         o.usdDecimals = 2

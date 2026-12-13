@@ -93,27 +93,34 @@ struct ChainBarMain {
         assert(heroTopContent.isStacked && heroTopContent.layoutMode == .stackedValueDetail && heroTopContent.topLine == "27.05" && heroTopContent.bottomLine == "$10.82", "Hero-top stacked layout mismatch: \(heroTopContent)")
         assert(heroTop.resolvedTopFontSize() > heroTop.resolvedBottomFontSize(), "Hero-top font hierarchy mismatch")
 
-        // Verify status bar icon-color alerts (Issue #10 + Issue #12: same chosen icon tinted by state, no extra symbols)
+        // Verify status bar widget foreground-color alerts (Issue #10 + Issue #12: entire text colored by state; icon is purely cosmetic)
         var alertOpt = StatusBarDisplayOptions()
         alertOpt.iconStyle = .catFill
+        alertOpt.iconMode = .hidden
         assert(alertOpt.showOutOfRangeWarning == true, "showOutOfRangeWarning should default true")
         assert(alertOpt.resolvedAlert(freshness: .critical, outOfRange: true) == .critical, "Critical should take top priority")
-        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Latency should resolve to yellow tint")
-        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == .outOfRange, "Out-of-range should resolve to purple tint")
+        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Latency should resolve to yellow text")
+        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == .outOfRange, "Out-of-range should resolve to purple text")
         assert(StatusBarAlertKind.critical.colorLabel != StatusBarAlertKind.latency.colorLabel && StatusBarAlertKind.latency.colorLabel != StatusBarAlertKind.outOfRange.colorLabel, "All alert states must have distinct colors")
+        let legacyWarnMode = try! JSONDecoder().decode(StatusBarIconMode.self, from: #""warnings_only""#.data(using: .utf8)!)
+        assert(legacyWarnMode == .hidden, "Legacy warnings_only iconMode must migrate cleanly to .hidden")
         MainActor.assumeIsolated {
-            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .fresh, outOfRange: false) == "cat.fill", "Normal state must keep chosen icon")
-            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .critical, outOfRange: false) == "cat.fill", "Critical alert must tint chosen icon instead of replacing it")
-            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .warning, outOfRange: false) == "cat.fill", "Latency alert must tint chosen icon instead of replacing it")
-            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .fresh, outOfRange: true) == "cat.fill", "Out-of-range alert must tint chosen icon instead of replacing it")
-            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .fresh, outOfRange: false) == nil, "Normal state must not apply alert tint")
-            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .critical, outOfRange: true) == .systemRed, "Critical tint must be red")
-            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .warning, outOfRange: true) == .systemYellow, "Latency tint must be yellow")
-            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .fresh, outOfRange: true) == .systemPurple, "Out-of-range tint must be purple")
+            // Hidden icon mode must NEVER pop up any icon even during alerts
+            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt) == nil, "Hidden iconMode must never display an icon")
+            // Alert colors apply to the entire widget text even when icon is hidden
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .fresh, outOfRange: false) == nil, "Normal state must use default system text color")
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .critical, outOfRange: true) == .systemRed, "Critical state must color text red")
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .warning, outOfRange: true) == StatusBarRenderer.latencyTintColor, "Latency state must color text yellow")
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .fresh, outOfRange: true) == .systemPurple, "Out-of-range state must color text purple")
+            let coloredTitle = StatusBarRenderer.singleLineAttributedTitle(text: "23.05", hasLeadingIcon: false, display: alertOpt, foregroundColor: .systemPurple)
+            assert((coloredTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor) == .systemPurple, "Single-line title must apply state foregroundColor")
+            var withCosmeticIcon = alertOpt
+            withCosmeticIcon.iconMode = .always
+            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: withCosmeticIcon) == "cat.fill", "Always iconMode must render purely cosmetic chosen icon")
         }
         alertOpt.showOutOfRangeWarning = false
-        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == nil, "Disabled showOutOfRangeWarning must suppress out-of-range alert")
-        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Disabled showOutOfRangeWarning must NOT suppress RPC latency alert")
+        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == nil, "Disabled showOutOfRangeWarning must suppress out-of-range color")
+        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Disabled showOutOfRangeWarning must NOT suppress RPC latency color")
         var optPure4 = StatusBarDisplayOptions.presetPureNumber()
         optPure4.tokenDecimals = 4
         assert(optPure4.format(amount: 22.46521, symbol: "AERO", usd: 8.21) == "22.4652", "Pure 4-decimal failed")
@@ -428,11 +435,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             button.toolTip = controller.activeMonitor.name
         }
 
+        let alertColor = StatusBarRenderer.resolvedAlertTintColor(
+            display: display,
+            freshness: freshness,
+            outOfRange: rangeWarning
+        )
         let resolvedIcon = StatusBarRenderer.resolveIcon(
             kind: controller.activeMonitor.kind,
             display: display,
-            freshness: freshness,
-            outOfRange: rangeWarning,
+            alertTintColor: alertColor,
             forDarkPreview: false
         )
 
@@ -444,7 +455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                 layoutMode: content.layoutMode,
                 display: display,
                 leadingIcon: resolvedIcon?.image,
-                isTintedAlert: resolvedIcon?.isTinted ?? false,
+                alertTintColor: alertColor,
                 forDarkPreview: false
             )
             button.attributedTitle = NSAttributedString()
@@ -459,7 +470,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         button.attributedTitle = StatusBarRenderer.singleLineAttributedTitle(
             text: content.topLine,
             hasLeadingIcon: resolvedIcon != nil,
-            display: display
+            display: display,
+            foregroundColor: alertColor
         )
     }
 
