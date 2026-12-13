@@ -2102,7 +2102,7 @@ struct MainWindowView: View {
             }
 
             if disp.iconMode != .hidden {
-                Picker("正常图标样式", selection: $vm.draft.statusBarDisplay.iconStyle) {
+                Picker("状态栏图标样式", selection: $vm.draft.statusBarDisplay.iconStyle) {
                     ForEach(StatusBarIconStyle.allCases) { style in
                         Label(style.displayName, systemImage: style.sfSymbol(for: vm.draft.kind))
                             .tag(style)
@@ -2111,28 +2111,34 @@ struct MainWindowView: View {
             }
 
             if vm.draft.kind == .aeroRewards {
-                Toggle("仓位超出区间时在状态栏显示警告", isOn: $vm.draft.statusBarDisplay.showOutOfRangeWarning)
+                Toggle("仓位超出区间时将状态栏图标变紫提醒", isOn: $vm.draft.statusBarDisplay.showOutOfRangeWarning)
             }
 
-            // Visual alert icon legend so users immediately recognize every status bar alert symbol
-            HStack(spacing: 12) {
-                Text("状态图例")
+            // Visual icon-color legend using the user's chosen status bar icon (Issue #12)
+            let chosenSymbol = disp.iconStyle.sfSymbol(for: vm.draft.kind)
+            HStack(spacing: 10) {
+                Text("图标颜色")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                HStack(spacing: 4) {
-                    Image(systemName: StatusBarAlertKind.critical.sfSymbolName)
-                        .foregroundStyle(.red)
-                    Text("断开 / 滞后>60s")
+                HStack(spacing: 3) {
+                    Image(systemName: chosenSymbol)
+                        .foregroundStyle(.primary)
+                    Text("正常")
                 }
-                HStack(spacing: 4) {
-                    Image(systemName: StatusBarAlertKind.latency.sfSymbolName)
+                HStack(spacing: 3) {
+                    Image(systemName: chosenSymbol)
+                        .foregroundStyle(.red)
+                    Text("断开 / >60s")
+                }
+                HStack(spacing: 3) {
+                    Image(systemName: chosenSymbol)
                         .foregroundStyle(.yellow)
                     Text("延迟 20–60s")
                 }
                 if vm.draft.kind == .aeroRewards {
-                    HStack(spacing: 4) {
-                        Image(systemName: StatusBarAlertKind.outOfRange.sfSymbolName)
+                    HStack(spacing: 3) {
+                        Image(systemName: chosenSymbol)
                             .foregroundStyle(disp.showOutOfRangeWarning ? Color.purple : Color.secondary)
                         Text(disp.showOutOfRangeWarning ? "超出区间" : "超出区间(已关)")
                             .foregroundStyle(disp.showOutOfRangeWarning ? Color.primary : Color.secondary)

@@ -10,6 +10,39 @@ enum StatusBarRenderer {
         let isTinted: Bool
     }
 
+    static func resolvedSymbolName(
+        kind: TemplateKind,
+        display: StatusBarDisplayOptions,
+        freshness: FreshnessLevel,
+        outOfRange: Bool
+    ) -> String? {
+        let alert = display.resolvedAlert(freshness: freshness, outOfRange: outOfRange)
+        let shouldShowIcon: Bool
+        switch display.iconMode {
+        case .always: shouldShowIcon = true
+        case .warningsOnly: shouldShowIcon = (alert != nil)
+        case .hidden: shouldShowIcon = false
+        }
+        guard shouldShowIcon else { return nil }
+        // Always keep the user's chosen status bar icon; communicate state via icon color (Issue #12).
+        return display.iconStyle.sfSymbol(for: kind)
+    }
+
+    static func resolvedAlertTintColor(
+        display: StatusBarDisplayOptions,
+        freshness: FreshnessLevel,
+        outOfRange: Bool
+    ) -> NSColor? {
+        guard let alert = display.resolvedAlert(freshness: freshness, outOfRange: outOfRange) else {
+            return nil
+        }
+        switch alert {
+        case .critical: return .systemRed
+        case .latency: return .systemYellow
+        case .outOfRange: return .systemPurple
+        }
+    }
+
     static func resolveIcon(
         kind: TemplateKind,
         display: StatusBarDisplayOptions,
@@ -17,29 +50,19 @@ enum StatusBarRenderer {
         outOfRange: Bool,
         forDarkPreview: Bool = false
     ) -> ResolvedIcon? {
-        let alert = display.resolvedAlert(freshness: freshness, outOfRange: outOfRange)
-        let hasAlert = (alert != nil)
-        let shouldShowIcon: Bool
-        switch display.iconMode {
-        case .always: shouldShowIcon = true
-        case .warningsOnly: shouldShowIcon = hasAlert
-        case .hidden: shouldShowIcon = false
+        guard let symbolName = resolvedSymbolName(
+            kind: kind,
+            display: display,
+            freshness: freshness,
+            outOfRange: outOfRange
+        ) else {
+            return nil
         }
-        guard shouldShowIcon else { return nil }
-
-        let symbolName: String
-        let tintColor: NSColor?
-        if let alert {
-            symbolName = alert.sfSymbolName
-            switch alert {
-            case .critical: tintColor = .systemRed
-            case .latency: tintColor = .systemYellow
-            case .outOfRange: tintColor = .systemPurple
-            }
-        } else {
-            symbolName = display.iconStyle.sfSymbol(for: kind)
-            tintColor = nil
-        }
+        let tintColor = resolvedAlertTintColor(
+            display: display,
+            freshness: freshness,
+            outOfRange: outOfRange
+        )
 
         let ptSize: CGFloat = display.compactFont ? 11.0 : 12.0
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: ptSize, weight: .medium)

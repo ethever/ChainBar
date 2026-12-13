@@ -522,7 +522,7 @@ final class AppController: ObservableObject {
         case .failed(_, let last):
             if let last {
                 var content = last.renderedStatusBarContent(using: display)
-                if !content.isStacked {
+                if !content.isStacked && display.iconMode == .hidden {
                     content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "\(content.topLine) !", bottomLine: nil)
                 }
                 onStatusBarUpdate?(content, .critical, true, display)

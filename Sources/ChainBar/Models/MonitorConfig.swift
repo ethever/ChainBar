@@ -738,18 +738,18 @@ enum StatusBarStackedAlignment: String, Codable, CaseIterable, Identifiable, Sen
 }
 
 enum StatusBarAlertKind: Equatable, Sendable {
-    /// RPC 断开或区块严重滞后（>60s）— 红色感叹号三角
+    /// RPC 断开或区块严重滞后（>60s）— 状态栏小图标变红
     case critical
-    /// 区块/节点延迟（20–60s）或部分链同步异常 — 黄色时钟
+    /// 区块/节点延迟（20–60s）或部分链同步异常 — 状态栏小图标变黄
     case latency
-    /// LP 仓位超出设定价格区间（受 showOutOfRangeWarning 开关控制）— 紫色双向区间标
+    /// LP 仓位超出设定价格区间（受 showOutOfRangeWarning 开关控制）— 状态栏小图标变紫
     case outOfRange
 
-    var sfSymbolName: String {
+    var colorLabel: String {
         switch self {
-        case .critical: return "exclamationmark.triangle.fill"
-        case .latency: return "clock.badge.exclamationmark.fill"
-        case .outOfRange: return "arrow.left.and.right.circle.fill"
+        case .critical: return "红"
+        case .latency: return "黄"
+        case .outOfRange: return "紫"
         }
     }
 
@@ -792,7 +792,7 @@ struct StatusBarDisplayOptions: Codable, Equatable, Sendable {
 
     var iconMode: StatusBarIconMode = .always
     var iconStyle: StatusBarIconStyle = .templateDefault
-    /// 是否在状态栏用紫色区间图标提示 LP 超出区间（关闭后超区间不覆盖状态栏图标，仅保留 RPC 延迟/断连警告）
+    /// 是否在 LP 超出区间时将状态栏小图标染为紫色提醒（关闭后超区间不变色，仅保留 RPC 延迟/断连染色）
     var showOutOfRangeWarning: Bool = true
     var prefix: String = ""
 

@@ -93,13 +93,24 @@ struct ChainBarMain {
         assert(heroTopContent.isStacked && heroTopContent.layoutMode == .stackedValueDetail && heroTopContent.topLine == "27.05" && heroTopContent.bottomLine == "$10.82", "Hero-top stacked layout mismatch: \(heroTopContent)")
         assert(heroTop.resolvedTopFontSize() > heroTop.resolvedBottomFontSize(), "Hero-top font hierarchy mismatch")
 
-        // Verify distinct non-conflicting alert icons & out-of-range warning toggle (Issue #10)
+        // Verify status bar icon-color alerts (Issue #10 + Issue #12: same chosen icon tinted by state, no extra symbols)
         var alertOpt = StatusBarDisplayOptions()
+        alertOpt.iconStyle = .catFill
         assert(alertOpt.showOutOfRangeWarning == true, "showOutOfRangeWarning should default true")
         assert(alertOpt.resolvedAlert(freshness: .critical, outOfRange: true) == .critical, "Critical should take top priority")
-        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Latency should resolve to yellow clock")
-        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == .outOfRange, "Out-of-range should resolve to purple range badge")
-        assert(StatusBarAlertKind.latency.sfSymbolName != StatusBarAlertKind.outOfRange.sfSymbolName, "Latency and out-of-range must use distinct symbols")
+        assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Latency should resolve to yellow tint")
+        assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == .outOfRange, "Out-of-range should resolve to purple tint")
+        assert(StatusBarAlertKind.critical.colorLabel != StatusBarAlertKind.latency.colorLabel && StatusBarAlertKind.latency.colorLabel != StatusBarAlertKind.outOfRange.colorLabel, "All alert states must have distinct colors")
+        MainActor.assumeIsolated {
+            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .fresh, outOfRange: false) == "cat.fill", "Normal state must keep chosen icon")
+            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .critical, outOfRange: false) == "cat.fill", "Critical alert must tint chosen icon instead of replacing it")
+            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .warning, outOfRange: false) == "cat.fill", "Latency alert must tint chosen icon instead of replacing it")
+            assert(StatusBarRenderer.resolvedSymbolName(kind: .aeroRewards, display: alertOpt, freshness: .fresh, outOfRange: true) == "cat.fill", "Out-of-range alert must tint chosen icon instead of replacing it")
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .fresh, outOfRange: false) == nil, "Normal state must not apply alert tint")
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .critical, outOfRange: true) == .systemRed, "Critical tint must be red")
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .warning, outOfRange: true) == .systemYellow, "Latency tint must be yellow")
+            assert(StatusBarRenderer.resolvedAlertTintColor(display: alertOpt, freshness: .fresh, outOfRange: true) == .systemPurple, "Out-of-range tint must be purple")
+        }
         alertOpt.showOutOfRangeWarning = false
         assert(alertOpt.resolvedAlert(freshness: .fresh, outOfRange: true) == nil, "Disabled showOutOfRangeWarning must suppress out-of-range alert")
         assert(alertOpt.resolvedAlert(freshness: .warning, outOfRange: true) == .latency, "Disabled showOutOfRangeWarning must NOT suppress RPC latency alert")
