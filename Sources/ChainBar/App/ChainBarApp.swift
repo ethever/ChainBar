@@ -159,7 +159,44 @@ struct ChainBarMain {
         let switchedQuoter = OnChainPricePoolConfig.ethereumUniswapV4xAeroUSDC().switchingPoolType(to: .slipstreamQuoter, isBaseChain: false)
         assert(switchedQuoter.poolType == .slipstreamQuoter && EVMAddressValidator.isValid(switchedQuoter.tokenInAddress) && EVMAddressValidator.isValid(switchedQuoter.tokenOutAddress) && switchedQuoter.useIndependentRPC, "switchingPoolType(.slipstreamQuoter) failed")
 
-        print("SELF_TEST_OK: \(rustResult) | Swift UI/Config/Alerts/Gas/Formatters verified")
+        // Verify freshness aging across sleep/offline durations & loopback URL detection (v0.4.3)
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let agingSnap = MonitorSnapshot(
+            monitorID: UUID(),
+            fetchedAt: baseDate,
+            blockNumber: 26_000_000,
+            blockTimestamp: baseDate.timeIntervalSince1970 - 5,
+            chainID: 1,
+            usedMulticall3: true,
+            usedRPCURL: "https://ethereum-rpc.publicnode.com",
+            usedRPCLabel: "PublicNode",
+            latencyMs: 50,
+            rawPrimaryAmount: 10.0,
+            rawPrimarySymbol: "AERO",
+            rawUSDValue: 4.0,
+            rawDailyAmount: nil,
+            statusBarText: "10.00",
+            statusBarBadgeWarning: false,
+            heroTitle: "AERO",
+            heroPrimaryValue: "10.00 AERO",
+            heroSecondaryValue: "$4.00",
+            dailyRateText: nil,
+            estimatedAPRPercent: nil,
+            priceSourceSummary: nil,
+            metrics: [],
+            aeroPositions: [],
+            note: nil
+        )
+        assert(agingSnap.freshnessLevel(at: baseDate.addingTimeInterval(5), hasError: false) == .fresh, "10s old block should be fresh")
+        assert(agingSnap.freshnessLevel(at: baseDate.addingTimeInterval(25), hasError: false) == .warning, "30s old block should be warning (yellow)")
+        assert(agingSnap.freshnessLevel(at: baseDate.addingTimeInterval(65), hasError: false) == .critical, "70s old block should be critical (red)")
+        assert(agingSnap.freshnessLevel(at: baseDate.addingTimeInterval(28_800), hasError: false) == .critical, "8h post-sleep block must be critical (red)")
+        MainActor.assumeIsolated {
+            assert(AppController.isLoopbackURL("http://127.0.0.1:8545") && AppController.isLoopbackURL("http://localhost:8545"), "Loopback URL check failed")
+            assert(!AppController.isLoopbackURL("https://ethereum-rpc.publicnode.com") && !AppController.isLoopbackURL("http://10.0.0.2:8545"), "Non-loopback URL misclassified")
+        }
+
+        print("SELF_TEST_OK: \(rustResult) | Swift UI/Config/Alerts/Gas/Wake/Formatters verified")
     }
 
     // MARK: - Headless One-Shot Verification CLI (Full + Lightweight Multicall3 comparison)

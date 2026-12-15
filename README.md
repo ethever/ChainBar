@@ -56,7 +56,7 @@ brew uninstall --cask chainbar
 
 ```bash
 cargo test --manifest-path rust/chainbar-core/Cargo.toml   # Rust + Alloy 核心单元测试
-./build-app.sh --version 0.4.2 --zip                       # 编译 Rust 静态库 + Swift 壳并打包 Release zip + SHA256
+./build-app.sh --version 0.4.3 --zip                       # 编译 Rust 静态库 + Swift 壳并打包 Release zip + SHA256
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --self-test
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --test-base-price
 ./dist/ChainBar.app/Contents/MacOS/ChainBar --test-gas
@@ -66,7 +66,7 @@ cargo test --manifest-path rust/chainbar-core/Cargo.toml   # Rust + Alloy 核心
 
 ### 自动发版（GitHub Actions）
 
-推送 `v*` 标签（如 `git tag v0.4.2 && git push origin v0.4.2`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动运行 `cargo test`、编译 Rust + Swift 混合单二进制、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
+推送 `v*` 标签（如 `git tag v0.4.3 && git push origin v0.4.3`）后，[release.yml](.github/workflows/release.yml) 会在 `macos-15` 上自动运行 `cargo test`、编译 Rust + Swift 混合单二进制、执行 `--self-test` 并发布附带界面截图的 GitHub Release。若在仓库 Secrets 中配置了具有 `ethever/homebrew-tap` 写权限的 `HOMEBREW_TAP_TOKEN`，还会自动更新 Cask 版本号与 `sha256`。
 
 ## License
 

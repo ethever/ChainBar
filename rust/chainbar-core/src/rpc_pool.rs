@@ -72,10 +72,11 @@ fn shared_http_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
-                .user_agent("ChainBar/0.4.0")
+                .user_agent("ChainBar/0.4.3")
                 .pool_max_idle_per_host(6)
+                .pool_idle_timeout(Duration::from_secs(30))
                 .tcp_nodelay(true)
-                .connect_timeout(Duration::from_secs(12))
+                .connect_timeout(Duration::from_secs(6))
                 .build()
                 .expect("failed to build reqwest client")
         })

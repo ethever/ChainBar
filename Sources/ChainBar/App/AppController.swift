@@ -1,5 +1,7 @@
 import AppKit
+import CoreGraphics
 import Foundation
+import Network
 import ServiceManagement
 
 enum ConfigStore {
@@ -70,9 +72,16 @@ final class AppController: ObservableObject {
 
     private var pollTask: Task<Void, Never>?
     private var fetchTask: Task<Void, Never>?
+    private var freshnessTask: Task<Void, Never>?
     private var gasPollTask: Task<Void, Never>?
     private var gasFetchTask: Task<Void, Never>?
-    private var isPausedForPower: Bool = false
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "art.ethever.ChainBar.network-monitor", qos: .utility)
+    private var isNetworkReachable: Bool = true
+    private var isSystemAsleep: Bool = false
+    private var isScreenAsleep: Bool = false
+    private var lastSleepEventAt: Date = .distantPast
+    private var currentFetchStartedAt: Date = .distantPast
     private var activeSurfaceCount: Int = 0
     private var lastFullRefreshAt: Date = .distantPast
     private let backgroundFullRefreshInterval: TimeInterval = 300 // 5 min
@@ -87,8 +96,11 @@ final class AppController: ObservableObject {
     func shutdown() {
         pollTask?.cancel()
         fetchTask?.cancel()
+        freshnessTask?.cancel()
         gasPollTask?.cancel()
         gasFetchTask?.cancel()
+        pathMonitor?.cancel()
+        pathMonitor = nil
         let nc = NSWorkspace.shared.notificationCenter
         for obs in powerObservers {
             nc.removeObserver(obs)
@@ -101,6 +113,8 @@ final class AppController: ObservableObject {
     }
 
     func start() {
+        startNetworkMonitor()
+        startFreshnessWatchdog()
         refreshNow(mode: .full, forceDiscovery: true)
         restartPollingLoop()
         if activeMonitor.statusBarDisplay.showClaimGasInPopover {
@@ -110,7 +124,11 @@ final class AppController: ObservableObject {
     }
 
     func surfaceDidOpen() {
+        // User explicitly interacted with UI — system & display are definitely awake
+        isSystemAsleep = false
+        isScreenAsleep = false
         activeSurfaceCount += 1
+        notifyStatusBar()
         if Date().timeIntervalSince(lastFullRefreshAt) > 10 || state.latestSnapshot == nil {
             refreshNow(mode: .full, forceDiscovery: false)
         }
@@ -256,10 +274,27 @@ final class AppController: ObservableObject {
         }
     }
 
-    func refreshNow(mode: FetchMode? = nil, forceDiscovery: Bool = false) {
-        fetchTask?.cancel()
+    func refreshNow(mode: FetchMode? = nil, forceDiscovery: Bool = false, cancelInFlight: Bool = true) {
+        if !cancelInFlight && isRefreshing && Date().timeIntervalSince(currentFetchStartedAt) < 45 {
+            // Do not kill an active slow/offline fetch on periodic ticks (avoids 15s-poll vs 16s-timeout livelock);
+            // still refresh status bar freshness color immediately.
+            notifyStatusBar()
+            return
+        }
+
         let monitor = activeMonitor
         let previous = state.latestSnapshot
+
+        if !isNetworkReachable && !isLoopbackOnlyMonitor(monitor) {
+            fetchTask?.cancel()
+            isRefreshing = false
+            staleSkipNote = nil
+            state = .failed("当前网络已断开，等待重新联网…", lastSnapshot: previous)
+            notifyStatusBar()
+            return
+        }
+
+        fetchTask?.cancel()
 
         let effectiveMode: FetchMode
         if let mode {
@@ -273,6 +308,7 @@ final class AppController: ObservableObject {
         }
 
         isRefreshing = true
+        currentFetchStartedAt = Date()
         if state == .idle {
             state = .loading
             notifyStatusBar()
@@ -435,6 +471,89 @@ final class AppController: ObservableObject {
 
     // MARK: - Private
 
+    static func isLoopbackURL(_ urlString: String) -> Bool {
+        guard let host = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() else {
+            return false
+        }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+
+    private func isLoopbackOnlyMonitor(_ monitor: MonitorItemConfig) -> Bool {
+        var urls = monitor.rpcPool.enabledEndpoints.map(\.url)
+        if monitor.kind == .aeroRewards {
+            for extra in monitor.aeroOptions.extraSources where extra.enabled {
+                urls.append(contentsOf: extra.rpcPool.enabledEndpoints.map(\.url))
+            }
+            if monitor.aeroOptions.pricePool.useIndependentRPC,
+               let custom = monitor.aeroOptions.pricePool.customRPCPool {
+                urls.append(contentsOf: custom.enabledEndpoints.map(\.url))
+            }
+        }
+        return !urls.isEmpty && urls.allSatisfy(Self.isLoopbackURL)
+    }
+
+    private func isEffectivelyPausedForPower() -> Bool {
+        if !isSystemAsleep && !isScreenAsleep {
+            return false
+        }
+        // Self-heal if macOS delivered sleep/wake notifications out of order (e.g. Dark Wake / lid race):
+        // if main display is awake and >3s has elapsed since the last sleep event, resume automatically.
+        let displayAwake = (CGDisplayIsAsleep(CGMainDisplayID()) == 0)
+        if displayAwake && Date().timeIntervalSince(lastSleepEventAt) > 3.0 {
+            isSystemAsleep = false
+            isScreenAsleep = false
+            return false
+        }
+        return true
+    }
+
+    private func startFreshnessWatchdog() {
+        freshnessTask?.cancel()
+        freshnessTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5), tolerance: .seconds(1))
+                guard !Task.isCancelled, let self else { break }
+                if !self.isEffectivelyPausedForPower() {
+                    self.notifyStatusBar()
+                }
+            }
+        }
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let reachable = (path.status == .satisfied)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasReachable = self.isNetworkReachable
+                self.isNetworkReachable = reachable
+
+                if !reachable {
+                    if !self.isLoopbackOnlyMonitor(self.activeMonitor) {
+                        self.fetchTask?.cancel()
+                        self.gasFetchTask?.cancel()
+                        self.isRefreshing = false
+                        self.isRefreshingGas = false
+                        self.staleSkipNote = nil
+                        self.state = .failed("当前网络已断开，等待重新联网…", lastSnapshot: self.state.latestSnapshot)
+                        self.notifyStatusBar()
+                    }
+                } else if !wasReachable && !self.isEffectivelyPausedForPower() {
+                    // Network just came back online: immediately recover without waiting for next poll tick
+                    self.refreshNow(mode: .full, forceDiscovery: false, cancelInFlight: true)
+                    if self.activeMonitor.statusBarDisplay.showClaimGasInPopover,
+                       self.activeMonitor.gasRefreshIntervalSeconds > 0 {
+                        self.refreshGasNow(force: false)
+                    }
+                }
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+    }
+
     private func restartPollingLoop() {
         pollTask?.cancel()
         let interval = max(5, activeMonitor.refreshIntervalSeconds)
@@ -442,8 +561,9 @@ final class AppController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(2))
                 guard !Task.isCancelled, let self else { break }
-                if !self.isPausedForPower {
-                    self.refreshNow(mode: nil, forceDiscovery: false)
+                if !self.isEffectivelyPausedForPower() {
+                    self.notifyStatusBar()
+                    self.refreshNow(mode: nil, forceDiscovery: false, cancelInFlight: false)
                 }
             }
         }
@@ -461,52 +581,86 @@ final class AppController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(5))
                 guard !Task.isCancelled, let self else { break }
-                if !self.isPausedForPower && self.activeMonitor.statusBarDisplay.showClaimGasInPopover {
+                if !self.isEffectivelyPausedForPower()
+                    && self.isNetworkReachable
+                    && self.activeMonitor.statusBarDisplay.showClaimGasInPopover {
                     self.refreshGasNow(force: false)
                 }
             }
         }
     }
 
+    private func handleWakeResume() {
+        // Immediately re-evaluate snapshot age (turns red right away if Mac was closed >60s & is offline!)
+        notifyStatusBar()
+        let allowCancel = Date().timeIntervalSince(currentFetchStartedAt) > 1.5
+        refreshNow(mode: nil, forceDiscovery: false, cancelInFlight: allowCancel)
+        if activeMonitor.statusBarDisplay.showClaimGasInPopover,
+           activeMonitor.gasRefreshIntervalSeconds > 0,
+           !isRefreshingGas {
+            refreshGasNow(force: false)
+        }
+    }
+
     private func observePowerEvents() {
         let nc = NSWorkspace.shared.notificationCenter
-        let pauseNames: [Notification.Name] = [
-            NSWorkspace.willSleepNotification,
-            NSWorkspace.screensDidSleepNotification
-        ]
-        let resumeNames: [Notification.Name] = [
-            NSWorkspace.didWakeNotification,
-            NSWorkspace.screensDidWakeNotification
-        ]
-        for name in pauseNames {
-            powerObservers.append(
-                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor in
-                        self?.isPausedForPower = true
-                        self?.fetchTask?.cancel()
-                        self?.gasFetchTask?.cancel()
-                    }
+
+        powerObservers.append(
+            nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isSystemAsleep = true
+                    self?.lastSleepEventAt = Date()
+                    self?.fetchTask?.cancel()
+                    self?.gasFetchTask?.cancel()
+                    self?.isRefreshing = false
+                    self?.isRefreshingGas = false
                 }
-            )
-        }
-        for name in resumeNames {
-            powerObservers.append(
-                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        let wasPaused = self.isPausedForPower
-                        self.isPausedForPower = false
-                        if wasPaused {
-                            self.refreshNow(mode: nil, forceDiscovery: false)
-                            if self.activeMonitor.statusBarDisplay.showClaimGasInPopover,
-                               self.activeMonitor.gasRefreshIntervalSeconds > 0 {
-                                self.refreshGasNow(force: false)
-                            }
-                        }
-                    }
+            }
+        )
+        powerObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.isScreenAsleep = true
+                    self?.lastSleepEventAt = Date()
+                    self?.fetchTask?.cancel()
+                    self?.gasFetchTask?.cancel()
+                    self?.isRefreshing = false
+                    self?.isRefreshingGas = false
                 }
-            )
-        }
+            }
+        )
+        powerObservers.append(
+            nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isSystemAsleep = false
+                    if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+                        self.isScreenAsleep = false
+                    }
+                    self.handleWakeResume()
+                }
+            }
+        )
+        powerObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isScreenAsleep = false
+                    self.isSystemAsleep = false
+                    self.handleWakeResume()
+                }
+            }
+        )
+        powerObservers.append(
+            nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isSystemAsleep = false
+                    self.isScreenAsleep = false
+                    self.handleWakeResume()
+                }
+            }
+        )
     }
 
     func notifyStatusBar() {
