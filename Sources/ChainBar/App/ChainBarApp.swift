@@ -191,6 +191,12 @@ struct ChainBarMain {
         assert(agingSnap.freshnessLevel(at: baseDate.addingTimeInterval(25), hasError: false) == .warning, "30s old block should be warning (yellow)")
         assert(agingSnap.freshnessLevel(at: baseDate.addingTimeInterval(65), hasError: false) == .critical, "70s old block should be critical (red)")
         assert(agingSnap.freshnessLevel(at: baseDate.addingTimeInterval(28_800), hasError: false) == .critical, "8h post-sleep block must be critical (red)")
+        // Verify exact one-shot freshness deadline scheduling (0 idle wakeups when healthy or critical)
+        let dFresh = agingSnap.nextFreshnessTransitionDelay(at: baseDate.addingTimeInterval(5)) ?? -1
+        assert(abs(dFresh - 11.1) < 0.05, "Expected 11.1s until 21.1s warning threshold, got \(dFresh)")
+        let dWarn = agingSnap.nextFreshnessTransitionDelay(at: baseDate.addingTimeInterval(25)) ?? -1
+        assert(abs(dWarn - 30.1) < 0.05, "Expected 30.1s until 60.1s critical threshold, got \(dWarn)")
+        assert(agingSnap.nextFreshnessTransitionDelay(at: baseDate.addingTimeInterval(65)) == nil, "Critical state must schedule zero timers")
         MainActor.assumeIsolated {
             assert(AppController.isLoopbackURL("http://127.0.0.1:8545") && AppController.isLoopbackURL("http://localhost:8545"), "Loopback URL check failed")
             assert(!AppController.isLoopbackURL("https://ethereum-rpc.publicnode.com") && !AppController.isLoopbackURL("http://10.0.0.2:8545"), "Non-loopback URL misclassified")

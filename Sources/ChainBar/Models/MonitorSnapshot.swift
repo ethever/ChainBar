@@ -350,6 +350,18 @@ struct MonitorSnapshot: Equatable, Sendable {
         if effectiveAge > 20 || hasPartialSyncWarning { return .warning }
         return .fresh
     }
+
+    /// Exact delay until `freshnessLevel` transitions to the next worse state (21s -> `.warning`, 60s -> `.critical`),
+    /// or `nil` when already `.critical`. Enables zero-polling one-shot freshness scheduling with zero idle wakeups.
+    func nextFreshnessTransitionDelay(at now: Date = Date()) -> TimeInterval? {
+        let level = freshnessLevel(at: now, hasError: false)
+        if level == .critical { return nil }
+        let anchor: Date = (blockTimestamp > 0)
+            ? min(fetchedAt, Date(timeIntervalSince1970: blockTimestamp))
+            : fetchedAt
+        let targetAge: TimeInterval = (level == .fresh) ? 21.1 : 60.1
+        return max(0.2, anchor.addingTimeInterval(targetAge).timeIntervalSince(now))
+    }
 }
 
 enum MonitorLoadState: Equatable, Sendable {

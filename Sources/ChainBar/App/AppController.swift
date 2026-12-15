@@ -114,21 +114,27 @@ final class AppController: ObservableObject {
 
     func start() {
         startNetworkMonitor()
-        startFreshnessWatchdog()
         refreshNow(mode: .full, forceDiscovery: true)
         restartPollingLoop()
         if activeMonitor.statusBarDisplay.showClaimGasInPopover {
             refreshGasNow(force: false)
         }
         restartGasPollingLoop()
+        scheduleNextFreshnessTransition()
     }
 
     func surfaceDidOpen() {
         // User explicitly interacted with UI — system & display are definitely awake
+        let wasPaused = isSystemAsleep || isScreenAsleep
         isSystemAsleep = false
         isScreenAsleep = false
         activeSurfaceCount += 1
         notifyStatusBar()
+        if wasPaused || (pollTask == nil && canRunNetworkLoops) {
+            restartPollingLoop()
+            restartGasPollingLoop()
+        }
+        scheduleNextFreshnessTransition()
         if Date().timeIntervalSince(lastFullRefreshAt) > 10 || state.latestSnapshot == nil {
             refreshNow(mode: .full, forceDiscovery: false)
         }
@@ -197,7 +203,10 @@ final class AppController: ObservableObject {
             if needsNetworkRefresh {
                 refreshNow(mode: .full, forceDiscovery: true)
             }
-            if oldActive.refreshIntervalSeconds != item.refreshIntervalSeconds || makeActive {
+            if oldActive.refreshIntervalSeconds != item.refreshIntervalSeconds
+                || oldActive.rpcPool != item.rpcPool
+                || makeActive
+                || (pollTask == nil && canRunNetworkLoops) {
                 restartPollingLoop()
             }
             let gasConfigChanged = queryTargetChanged
@@ -507,16 +516,41 @@ final class AppController: ObservableObject {
         return true
     }
 
-    private func startFreshnessWatchdog() {
+    private var canRunNetworkLoops: Bool {
+        !isEffectivelyPausedForPower() && (isNetworkReachable || isLoopbackOnlyMonitor(activeMonitor))
+    }
+
+    /// Cancels ALL background timers & in-flight tasks so ChainBar causes 0.0 idle wakeups while screen is off or Mac is asleep.
+    private func suspendAllTimersForPower() {
+        pollTask?.cancel(); pollTask = nil
+        gasPollTask?.cancel(); gasPollTask = nil
+        freshnessTask?.cancel(); freshnessTask = nil
+        fetchTask?.cancel(); fetchTask = nil
+        gasFetchTask?.cancel(); gasFetchTask = nil
+        isRefreshing = false
+        isRefreshingGas = false
+    }
+
+    /// One-shot exact-deadline scheduler: wakes ONLY at the exact 21s (yellow) or 60s (red) threshold.
+    /// During healthy polling (every 15s) or once `.critical` / offline / asleep, this fires ZERO times.
+    private func scheduleNextFreshnessTransition() {
         freshnessTask?.cancel()
+        freshnessTask = nil
+        guard !isEffectivelyPausedForPower() else { return }
+        guard case .loaded(let snap) = state,
+              let delay = snap.nextFreshnessTransitionDelay() else {
+            return
+        }
         freshnessTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5), tolerance: .seconds(1))
-                guard !Task.isCancelled, let self else { break }
-                if !self.isEffectivelyPausedForPower() {
-                    self.notifyStatusBar()
-                }
+            do {
+                try await Task.sleep(for: .milliseconds(Int((delay * 1000.0).rounded(.up))), tolerance: .milliseconds(250))
+            } catch {
+                return
             }
+            guard !Task.isCancelled, let self else { return }
+            self.freshnessTask = nil
+            guard !self.isEffectivelyPausedForPower() else { return }
+            self.notifyStatusBar()
         }
     }
 
@@ -532,20 +566,32 @@ final class AppController: ObservableObject {
 
                 if !reachable {
                     if !self.isLoopbackOnlyMonitor(self.activeMonitor) {
-                        self.fetchTask?.cancel()
-                        self.gasFetchTask?.cancel()
+                        // Offline: pause poll & freshness timers completely (0 idle wakeups offline!) and turn red immediately
+                        self.pollTask?.cancel(); self.pollTask = nil
+                        self.gasPollTask?.cancel(); self.gasPollTask = nil
+                        self.freshnessTask?.cancel(); self.freshnessTask = nil
+                        self.fetchTask?.cancel(); self.fetchTask = nil
+                        self.gasFetchTask?.cancel(); self.gasFetchTask = nil
                         self.isRefreshing = false
                         self.isRefreshingGas = false
                         self.staleSkipNote = nil
                         self.state = .failed("当前网络已断开，等待重新联网…", lastSnapshot: self.state.latestSnapshot)
                         self.notifyStatusBar()
                     }
-                } else if !wasReachable && !self.isEffectivelyPausedForPower() {
-                    // Network just came back online: immediately recover without waiting for next poll tick
-                    self.refreshNow(mode: .full, forceDiscovery: false, cancelInFlight: true)
-                    if self.activeMonitor.statusBarDisplay.showClaimGasInPopover,
-                       self.activeMonitor.gasRefreshIntervalSeconds > 0 {
-                        self.refreshGasNow(force: false)
+                } else if !wasReachable {
+                    // Self-heal display wake if network reconnected right after opening the lid
+                    if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
+                        self.isSystemAsleep = false
+                        self.isScreenAsleep = false
+                    }
+                    if !self.isEffectivelyPausedForPower() {
+                        self.restartPollingLoop()
+                        self.restartGasPollingLoop()
+                        self.refreshNow(mode: .full, forceDiscovery: false, cancelInFlight: true)
+                        if self.activeMonitor.statusBarDisplay.showClaimGasInPopover,
+                           self.activeMonitor.gasRefreshIntervalSeconds > 0 {
+                            self.refreshGasNow(force: false)
+                        }
                     }
                 }
             }
@@ -556,14 +602,23 @@ final class AppController: ObservableObject {
 
     private func restartPollingLoop() {
         pollTask?.cancel()
+        pollTask = nil
+        guard canRunNetworkLoops else { return }
         let interval = max(5, activeMonitor.refreshIntervalSeconds)
+        let tol = max(2, interval / 5)
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(2))
+                do {
+                    try await Task.sleep(for: .seconds(interval), tolerance: .seconds(tol))
+                } catch {
+                    break
+                }
                 guard !Task.isCancelled, let self else { break }
-                if !self.isEffectivelyPausedForPower() {
+                if self.canRunNetworkLoops {
                     self.notifyStatusBar()
                     self.refreshNow(mode: nil, forceDiscovery: false, cancelInFlight: false)
+                } else {
+                    break
                 }
             }
         }
@@ -571,20 +626,27 @@ final class AppController: ObservableObject {
 
     private func restartGasPollingLoop() {
         gasPollTask?.cancel()
+        gasPollTask = nil
         let monitor = activeMonitor
-        guard monitor.statusBarDisplay.showClaimGasInPopover,
+        guard canRunNetworkLoops,
+              monitor.statusBarDisplay.showClaimGasInPopover,
               monitor.gasRefreshIntervalSeconds > 0 else {
             return
         }
         let interval = max(30, monitor.gasRefreshIntervalSeconds)
+        let tol = max(5, interval / 10)
         gasPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(5))
+                do {
+                    try await Task.sleep(for: .seconds(interval), tolerance: .seconds(tol))
+                } catch {
+                    break
+                }
                 guard !Task.isCancelled, let self else { break }
-                if !self.isEffectivelyPausedForPower()
-                    && self.isNetworkReachable
-                    && self.activeMonitor.statusBarDisplay.showClaimGasInPopover {
+                if self.canRunNetworkLoops && self.activeMonitor.statusBarDisplay.showClaimGasInPopover {
                     self.refreshGasNow(force: false)
+                } else {
+                    break
                 }
             }
         }
@@ -593,12 +655,19 @@ final class AppController: ObservableObject {
     private func handleWakeResume() {
         // Immediately re-evaluate snapshot age (turns red right away if Mac was closed >60s & is offline!)
         notifyStatusBar()
-        let allowCancel = Date().timeIntervalSince(currentFetchStartedAt) > 1.5
-        refreshNow(mode: nil, forceDiscovery: false, cancelInFlight: allowCancel)
-        if activeMonitor.statusBarDisplay.showClaimGasInPopover,
-           activeMonitor.gasRefreshIntervalSeconds > 0,
-           !isRefreshingGas {
-            refreshGasNow(force: false)
+        if canRunNetworkLoops {
+            if pollTask == nil { restartPollingLoop() }
+            if gasPollTask == nil { restartGasPollingLoop() }
+            let allowCancel = Date().timeIntervalSince(currentFetchStartedAt) > 1.5
+            refreshNow(mode: nil, forceDiscovery: false, cancelInFlight: allowCancel)
+            if activeMonitor.statusBarDisplay.showClaimGasInPopover,
+               activeMonitor.gasRefreshIntervalSeconds > 0,
+               !isRefreshingGas {
+                refreshGasNow(force: false)
+            }
+        } else if !isNetworkReachable && !isLoopbackOnlyMonitor(activeMonitor) {
+            state = .failed("当前网络已断开，等待重新联网…", lastSnapshot: state.latestSnapshot)
+            notifyStatusBar()
         }
     }
 
@@ -610,10 +679,7 @@ final class AppController: ObservableObject {
                 Task { @MainActor in
                     self?.isSystemAsleep = true
                     self?.lastSleepEventAt = Date()
-                    self?.fetchTask?.cancel()
-                    self?.gasFetchTask?.cancel()
-                    self?.isRefreshing = false
-                    self?.isRefreshingGas = false
+                    self?.suspendAllTimersForPower()
                 }
             }
         )
@@ -622,10 +688,7 @@ final class AppController: ObservableObject {
                 Task { @MainActor in
                     self?.isScreenAsleep = true
                     self?.lastSleepEventAt = Date()
-                    self?.fetchTask?.cancel()
-                    self?.gasFetchTask?.cancel()
-                    self?.isRefreshing = false
-                    self?.isRefreshingGas = false
+                    self?.suspendAllTimersForPower()
                 }
             }
         )
@@ -637,7 +700,9 @@ final class AppController: ObservableObject {
                     if CGDisplayIsAsleep(CGMainDisplayID()) == 0 {
                         self.isScreenAsleep = false
                     }
-                    self.handleWakeResume()
+                    if !self.isScreenAsleep {
+                        self.handleWakeResume()
+                    }
                 }
             }
         )
@@ -669,10 +734,13 @@ final class AppController: ObservableObject {
         case .idle, .loading:
             let content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "同步中…", bottomLine: nil)
             onStatusBarUpdate?(content, .fresh, false, display)
+            freshnessTask?.cancel()
+            freshnessTask = nil
         case .loaded(let snap):
             let fresh = snap.freshnessLevel(hasError: false)
             let content = snap.renderedStatusBarContent(using: display)
             onStatusBarUpdate?(content, fresh, snap.statusBarBadgeWarning, display)
+            scheduleNextFreshnessTransition()
         case .failed(_, let last):
             if let last {
                 let content = last.renderedStatusBarContent(using: display)
@@ -681,6 +749,8 @@ final class AppController: ObservableObject {
                 let content = StatusBarRenderedContent(layoutMode: .singleLine, topLine: "RPC 断开", bottomLine: nil)
                 onStatusBarUpdate?(content, .critical, true, display)
             }
+            freshnessTask?.cancel()
+            freshnessTask = nil
         }
     }
 }
